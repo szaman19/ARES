@@ -1,0 +1,356 @@
+{
+  "$defs": {
+    "ArtifactRef": {
+      "description": "Immutable reference to a content-addressed artifact stored in ArtifactStore.",
+      "properties": {
+        "byte_size": {
+          "title": "Byte Size",
+          "type": "integer"
+        },
+        "mime_type": {
+          "default": "application/octet-stream",
+          "title": "Mime Type",
+          "type": "string"
+        },
+        "path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Path"
+        },
+        "preview": {
+          "default": "",
+          "title": "Preview",
+          "type": "string"
+        },
+        "ref_id": {
+          "title": "Ref Id",
+          "type": "string"
+        },
+        "sha256": {
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ref_id",
+        "sha256",
+        "byte_size"
+      ],
+      "title": "ArtifactRef",
+      "type": "object"
+    },
+    "InputRequest": {
+      "description": "First-class user-I/O / clarification request emitted by a solving task.",
+      "properties": {
+        "choices": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Choices"
+        },
+        "default": {
+          "default": null,
+          "title": "Default"
+        },
+        "input_schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Input Schema"
+        },
+        "kind": {
+          "default": "text",
+          "enum": [
+            "text",
+            "choice",
+            "file",
+            "json"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "prompt": {
+          "title": "Prompt",
+          "type": "string"
+        },
+        "request_id": {
+          "title": "Request Id",
+          "type": "string"
+        },
+        "required": {
+          "default": true,
+          "title": "Required",
+          "type": "boolean"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id",
+        "task_id",
+        "prompt"
+      ],
+      "title": "InputRequest",
+      "type": "object"
+    },
+    "SolveStats": {
+      "description": "Aggregate execution counters exposed on SolveResult.",
+      "properties": {
+        "notes_written": {
+          "default": 0,
+          "title": "Notes Written",
+          "type": "integer"
+        },
+        "replans": {
+          "default": 0,
+          "title": "Replans",
+          "type": "integer"
+        },
+        "tasks_completed": {
+          "default": 0,
+          "title": "Tasks Completed",
+          "type": "integer"
+        },
+        "tasks_failed": {
+          "default": 0,
+          "title": "Tasks Failed",
+          "type": "integer"
+        },
+        "tasks_pruned": {
+          "default": 0,
+          "title": "Tasks Pruned",
+          "type": "integer"
+        },
+        "tasks_total": {
+          "default": 0,
+          "title": "Tasks Total",
+          "type": "integer"
+        },
+        "verifications_run": {
+          "default": 0,
+          "title": "Verifications Run",
+          "type": "integer"
+        }
+      },
+      "title": "SolveStats",
+      "type": "object"
+    },
+    "Usage": {
+      "description": "Cumulative LLM token, call, and cost accounting.",
+      "properties": {
+        "completion_tokens": {
+          "default": 0,
+          "title": "Completion Tokens",
+          "type": "integer"
+        },
+        "cost_usd": {
+          "default": 0.0,
+          "title": "Cost Usd",
+          "type": "number"
+        },
+        "llm_calls": {
+          "default": 0,
+          "title": "Llm Calls",
+          "type": "integer"
+        },
+        "prompt_tokens": {
+          "default": 0,
+          "title": "Prompt Tokens",
+          "type": "integer"
+        },
+        "total_tokens": {
+          "default": 0,
+          "title": "Total Tokens",
+          "type": "integer"
+        }
+      },
+      "title": "Usage",
+      "type": "object"
+    },
+    "VerificationResult": {
+      "description": "Deterministic outcome returned by a Verifier.",
+      "properties": {
+        "artifacts": {
+          "items": {
+            "$ref": "#/$defs/ArtifactRef"
+          },
+          "title": "Artifacts",
+          "type": "array"
+        },
+        "diagnostics": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "additionalProperties": true,
+              "type": "object"
+            }
+          ],
+          "default": "",
+          "title": "Diagnostics"
+        },
+        "passed": {
+          "title": "Passed",
+          "type": "boolean"
+        },
+        "score": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Score"
+        }
+      },
+      "required": [
+        "passed"
+      ],
+      "title": "VerificationResult",
+      "type": "object"
+    }
+  },
+  "description": "Frozen L2 terminal or suspended outcome persisted to ``<run_dir>/result.json``.",
+  "properties": {
+    "best_candidate": {
+      "anyOf": [
+        {},
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Best Candidate"
+    },
+    "best_verification": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VerificationResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "pending_inputs": {
+      "items": {
+        "$ref": "#/$defs/InputRequest"
+      },
+      "title": "Pending Inputs",
+      "type": "array"
+    },
+    "run_dir": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Run Dir"
+    },
+    "run_id": {
+      "title": "Run Id",
+      "type": "string"
+    },
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "solution": {
+      "anyOf": [
+        {},
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Solution"
+    },
+    "stats": {
+      "$ref": "#/$defs/SolveStats"
+    },
+    "status": {
+      "enum": [
+        "verified",
+        "unverified",
+        "suspended",
+        "failed",
+        "budget_exceeded"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "summary": {
+      "default": "",
+      "title": "Summary",
+      "type": "string"
+    },
+    "usage": {
+      "$ref": "#/$defs/Usage"
+    },
+    "usage_by_role": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Usage"
+      },
+      "title": "Usage By Role",
+      "type": "object"
+    },
+    "verification": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/VerificationResult"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "wall_clock_ms": {
+      "default": 0.0,
+      "title": "Wall Clock Ms",
+      "type": "number"
+    }
+  },
+  "required": [
+    "run_id",
+    "status"
+  ],
+  "title": "SolveResult",
+  "type": "object"
+}

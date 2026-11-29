@@ -111,3 +111,51 @@ def test_write_visualizer_html_and_cli_entrypoint(
     cli_html_text = cli_html.read_text(encoding="utf-8")
     assert '"curatedStories": []' in cli_html_text
     assert '"realRunBundle": {' in cli_html_text
+
+
+def test_viz_renders_solver_bundle_with_graph_mutations_and_command_verifier(
+    tmp_path: Path,
+) -> None:
+    import sys
+
+    from ares.ext.solver import (
+        CommandVerifier,
+        ProblemSpec,
+        Solver,
+        SolverConfig,
+        StubLLMClient,
+    )
+
+    verifier_script = tmp_path / "check.py"
+    verifier_script.write_text(
+        "import json, sys\n"
+        "cand = json.load(sys.stdin)\n"
+        "ok = cand == 'SOLVED'\n"
+        "print(json.dumps({'passed': ok, 'score': 1.0 if ok else 0.0}))\n",
+        encoding="utf-8",
+    )
+
+    run_dir = tmp_path / "solver_viz_run"
+    solver = Solver(
+        planner_llm=StubLLMClient({"action": "propose", "candidate": "SOLVED"}),
+        config=SolverConfig(),
+    )
+    res = solver.solve(
+        ProblemSpec(goal="Produce SOLVED for viz check"),
+        CommandVerifier([sys.executable, str(verifier_script)], result_mode="json"),
+        run_dir=run_dir,
+    )
+    assert res.status == "verified"
+
+    bundle = export_run_bundle(run_dir, title="Solver Viz Check")
+    assert bundle["status"] == "done"
+    assert bundle["solver_result"]["schema_version"] == "1.0"
+    assert bundle["solver_result"]["status"] == "verified"
+    assert bundle["logical_graph"]["schema_version"] == "1.0"
+    assert len(bundle["solver_events"]) >= 4
+
+    out_html = tmp_path / "solver_trace.html"
+    write_visualizer_html(out_html, run_dir=run_dir, title="Solver Viz Check")
+    html_text = out_html.read_text(encoding="utf-8")
+    assert "Solver Viz Check" in html_text
+    assert not re.search(r"<(script|link)[^>]+https?://", html_text, re.IGNORECASE)

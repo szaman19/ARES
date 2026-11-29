@@ -1,0 +1,72 @@
+{
+  "description": "First-class user-I/O / clarification request emitted by a solving task.",
+  "properties": {
+    "choices": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Choices"
+    },
+    "default": {
+      "default": null,
+      "title": "Default"
+    },
+    "input_schema": {
+      "anyOf": [
+        {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Input Schema"
+    },
+    "kind": {
+      "default": "text",
+      "enum": [
+        "text",
+        "choice",
+        "file",
+        "json"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "prompt": {
+      "title": "Prompt",
+      "type": "string"
+    },
+    "request_id": {
+      "title": "Request Id",
+      "type": "string"
+    },
+    "required": {
+      "default": true,
+      "title": "Required",
+      "type": "boolean"
+    },
+    "task_id": {
+      "title": "Task Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "request_id",
+    "task_id",
+    "prompt"
+  ],
+  "title": "InputRequest",
+  "type": "object"
+}

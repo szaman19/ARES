@@ -1,0 +1,3 @@
+AlphaGenome Single Variant Analysis - Terms Notification
+Notified user to review terms of service at: https://deepmind.google.com/science/alphagenome/
+Timestamp: 2026-11-27T16:24:50-05:00

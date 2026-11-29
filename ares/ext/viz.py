@@ -96,7 +96,7 @@ def export_run_bundle(
             "binary": is_binary,
         }
 
-    return {
+    bundle: dict[str, Any] = {
         "schema": "ares_viz_bundle_v1",
         "title": title or f"Real ARES Run ({run_id})",
         "run_id": run_id,
@@ -110,6 +110,27 @@ def export_run_bundle(
         "events": [ev.model_dump() for ev in events],
         "artifacts": artifacts,
     }
+
+    solver_result_path = run_path / "result.json"
+    if solver_result_path.exists():
+        bundle["solver_result"] = json.loads(solver_result_path.read_text(encoding="utf-8"))
+    logical_graph_path = run_path / "graph.json"
+    if logical_graph_path.exists():
+        bundle["logical_graph"] = json.loads(logical_graph_path.read_text(encoding="utf-8"))
+    solver_events_path = run_path / "solver_events.jsonl"
+    if solver_events_path.exists():
+        bundle["solver_events"] = [
+            json.loads(line)
+            for line in solver_events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    notes_path = run_path / "notes.jsonl"
+    if notes_path.exists():
+        bundle["notes_count"] = sum(
+            1 for line in notes_path.read_text(encoding="utf-8").splitlines() if line.strip()
+        )
+
+    return bundle
 
 
 def _story_physics_simulation() -> dict[str, Any]:
@@ -1384,6 +1405,9 @@ const ARES_PAYLOAD = __PAYLOAD_JSON__;
     const totalTokens = (bundle.usage && bundle.usage.total_tokens) || 0;
     const llmCalls = (bundle.usage && bundle.usage.llm_calls) || 0;
     const cancelledCount = taskIds.filter((id) => tasks[id].status === "cancelled").length;
+    const mutationCount = events.filter((ev) =>
+      ["task_updated", "dep_added", "dep_removed", "branch_pruned"].includes(ev.event_type)
+    ).length;
 
     const waves = [];
     const seenTasks = new Set();
@@ -1416,7 +1440,7 @@ const ARES_PAYLOAD = __PAYLOAD_JSON__;
       return {
         headline: isFinal ? `Real run finished (${bundle.status})` : `Live checkpoint wave ${idx + 1}`,
         narration: isFinal
-          ? `Real ARES run (${taskIds.length} tasks, ${cancelledCount} cancelled early). Click any box to inspect artifacts.`
+          ? `Real ARES run (${taskIds.length} tasks, ${cancelledCount} cancelled early${mutationCount > 0 ? `, ${mutationCount} graph edits` : ""}). Click any box to inspect artifacts.`
           : `Showing ${visibleIds.length} of ${taskIds.length} tasks materialized from state.json.`,
         visibleTaskIds: visibleIds,
         activeTaskIds: visibleIds.slice(-3),
@@ -1434,9 +1458,9 @@ const ARES_PAYLOAD = __PAYLOAD_JSON__;
 
     const enrichedTasks = {};
     for (const [tid, t] of Object.entries(tasks)) {
-      let roleBadge = t.deterministic ? "verifier" : "llm";
-      if (t.status === "suspended" || t.suspend_reason) roleBadge = "gate";
-      else if (t.continuation_id || (t.wait_for && t.wait_for.length > 0)) roleBadge = "orchestrator";
+      let roleBadge = t.deterministic || t.state === "verify" ? "verifier" : "llm";
+      if (t.status === "suspended" || t.suspend_reason || t.state === "ask_user") roleBadge = "gate";
+      else if (t.state === "plan" || t.state === "replan" || t.continuation_id || (t.wait_for && t.wait_for.length > 0)) roleBadge = "orchestrator";
       enrichedTasks[tid] = {
         ...t,
         viz: {

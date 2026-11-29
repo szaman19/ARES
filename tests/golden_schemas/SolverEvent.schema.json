@@ -1,0 +1,64 @@
+{
+  "description": "Semantic L2 lifecycle event streamed to ``<run_dir>/solver_events.jsonl``.",
+  "properties": {
+    "event_type": {
+      "enum": [
+        "plan_created",
+        "task_added",
+        "task_started",
+        "task_updated",
+        "task_completed",
+        "task_failed",
+        "dep_added",
+        "dep_removed",
+        "branch_pruned",
+        "note_published",
+        "candidate_verified",
+        "replan_triggered",
+        "input_requested",
+        "input_received",
+        "finished"
+      ],
+      "title": "Event Type",
+      "type": "string"
+    },
+    "payload": {
+      "additionalProperties": true,
+      "title": "Payload",
+      "type": "object"
+    },
+    "schema_version": {
+      "const": "1.0",
+      "default": "1.0",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "seq": {
+      "title": "Seq",
+      "type": "integer"
+    },
+    "task_id": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Task Id"
+    },
+    "timestamp": {
+      "title": "Timestamp",
+      "type": "string"
+    }
+  },
+  "required": [
+    "seq",
+    "timestamp",
+    "event_type"
+  ],
+  "title": "SolverEvent",
+  "type": "object"
+}

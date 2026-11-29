@@ -7,26 +7,36 @@ import json
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Literal, TypeVar
 
 from ares.store import ArtifactStore, CheckpointStore
 from ares.types import (
+    AddDep,
+    AddTask,
+    DepOutcome,
     Done,
     Event,
     EventType,
     Fail,
+    GraphEdit,
+    GraphView,
     JoinMode,
+    PruneBranch,
+    RemoveDep,
     RunBudget,
     RunResult,
     Spawn,
     Suspend,
     Task,
+    TaskSnapshot,
     TaskSpec,
     Transition,
+    UpdateTask,
     Usage,
 )
 
@@ -38,13 +48,32 @@ def _utc_now_iso() -> str:
 
 
 def _compute_dedup_key(task: Task, tasks: dict[str, Task]) -> str:
+    if task.on_dep_failure == "deliver":
+        deps_payload: dict[str, Any] = {
+            dep_id: {
+                "status": tasks[dep_id].status,
+                "output": tasks[dep_id].output if tasks[dep_id].status == "done" else None,
+                "error": tasks[dep_id].error,
+            }
+            for dep_id in sorted(task.depends_on)
+        }
+    else:
+        deps_payload = {dep_id: tasks[dep_id].output for dep_id in sorted(task.depends_on)}
     payload = {
         "state": task.state,
         "input": task.input,
-        "deps": {dep_id: tasks[dep_id].output for dep_id in sorted(task.depends_on)},
+        "deps": deps_payload,
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     return f"auto:{hashlib.sha256(raw).hexdigest()}"
+
+
+class _GraphEditError(Exception):
+    """Internal validation error triggering atomic rollback of a GraphEdit batch."""
+
+
+class _GraphEditBudgetError(Exception):
+    """Internal budget exhaustion error during GraphEdit application."""
 
 
 class TaskContext:
@@ -58,14 +87,21 @@ class TaskContext:
         task_id: str | None = None,
         run_id: str | None = None,
         emit_fn: Callable[[EventType, str | None, dict[str, Any] | None], Event] | None = None,
+        graph: GraphView | None = None,
     ) -> None:
         self.store = store
         self.resume_data = resume_data
         self.task_id = task_id
         self.run_id = run_id
         self._emit_fn = emit_fn
+        self._graph = graph if graph is not None else GraphView()
         self._usage = Usage()
         self._usage_lock = Lock()
+
+    @property
+    def graph(self) -> GraphView:
+        """Read-only snapshot of the live task graph at the start of this wave."""
+        return self._graph
 
     def record_usage(
         self,
@@ -282,6 +318,7 @@ class _RunSession:
                 parent_id=parent_id,
                 depth=depth,
                 dedup_key=spec.dedup_key,
+                on_dep_failure=spec.on_dep_failure,
                 deterministic=bool(cfg.deterministic) if cfg is not None else False,
                 metadata=dict(spec.metadata),
             )
@@ -304,6 +341,7 @@ class _RunSession:
                 depth=eff_then_depth,
                 status=then_status,
                 dedup_key=then_spec.dedup_key,
+                on_dep_failure=then_spec.on_dep_failure,
                 deterministic=bool(then_cfg.deterministic) if then_cfg is not None else False,
                 metadata=dict(then_spec.metadata),
             )
@@ -397,9 +435,11 @@ class _RunSession:
         while changed:
             changed = False
 
-            # 1. Propagate dependency failures/cancellations to pending tasks.
+            # 1. Propagate dependency failures/cancellations to pending tasks (unless on_dep_failure == "deliver").
             for task in list(self.tasks.values()):
                 if task.status != "pending":
+                    continue
+                if task.on_dep_failure == "deliver":
                     continue
                 failed_dep = next(
                     (
@@ -507,33 +547,62 @@ class _RunSession:
                         changed = True
                 elif task.wait_for:
                     children = [self.tasks[cid] for cid in task.wait_for]
-                    failed_children = [c for c in children if c.status == "failed"]
-                    if failed_children:
-                        first_fail = failed_children[0]
-                        task.status = "failed"
-                        task.error = first_fail.error or f"Child task {first_fail.id} failed"
-                        self.emit(
-                            "task_failed",
-                            task_id=task.id,
-                            payload={"failed_child": first_fail.id, "error": task.error},
-                        )
-                        changed = True
-                    elif all(c.status == "done" for c in children):
-                        gathered = {c.id: c.output for c in children}
-                        output_val, ref = self.store.maybe_spill(
-                            gathered,
-                            self.budget.max_inline_bytes,
-                        )
-                        task.output = output_val
-                        if ref is not None:
-                            task.spilled_artifact_id = ref.ref_id
-                        task.status = "done"
-                        self.emit(
-                            "task_done",
-                            task_id=task.id,
-                            payload={"gathered": list(task.wait_for)},
-                        )
-                        changed = True
+                    if task.on_dep_failure == "deliver":
+                        if all(c.status in ("done", "failed", "cancelled") for c in children):
+                            outcomes = {
+                                c.id: DepOutcome(
+                                    task_id=c.id,
+                                    status=c.status,
+                                    output=c.output if c.status == "done" else None,
+                                    error=c.error,
+                                )
+                                for c in children
+                            }
+                            output_val, ref = self.store.maybe_spill(
+                                {cid: o.model_dump() for cid, o in outcomes.items()},
+                                self.budget.max_inline_bytes,
+                            )
+                            task.output = output_val if ref is not None else outcomes
+                            if ref is not None:
+                                task.spilled_artifact_id = ref.ref_id
+                            task.status = "done"
+                            self.emit(
+                                "task_done",
+                                task_id=task.id,
+                                payload={"gathered": list(task.wait_for), "on_dep_failure": "deliver"},
+                            )
+                            changed = True
+                    else:
+                        bad_children = [c for c in children if c.status in ("failed", "cancelled")]
+                        if bad_children:
+                            first_bad = bad_children[0]
+                            task.status = "failed"
+                            task.error = (
+                                first_bad.error
+                                or f"Child task {first_bad.id} {'failed' if first_bad.status == 'failed' else 'cancelled'}"
+                            )
+                            self.emit(
+                                "task_failed",
+                                task_id=task.id,
+                                payload={"failed_child": first_bad.id, "error": task.error},
+                            )
+                            changed = True
+                        elif all(c.status == "done" for c in children):
+                            gathered = {c.id: c.output for c in children}
+                            output_val, ref = self.store.maybe_spill(
+                                gathered,
+                                self.budget.max_inline_bytes,
+                            )
+                            task.output = output_val
+                            if ref is not None:
+                                task.spilled_artifact_id = ref.ref_id
+                            task.status = "done"
+                            self.emit(
+                                "task_done",
+                                task_id=task.id,
+                                payload={"gathered": list(task.wait_for)},
+                            )
+                            changed = True
 
     def _done_by_dedup_key(self) -> dict[str, Task]:
         mapping: dict[str, Task] = {}
@@ -553,7 +622,14 @@ class _RunSession:
             for task in self.tasks.values():
                 if task.status != "pending":
                     continue
-                if not all(self.tasks[dep_id].status == "done" for dep_id in task.depends_on):
+                if task.on_dep_failure == "deliver":
+                    ready = all(
+                        self.tasks[dep_id].status in ("done", "failed", "cancelled")
+                        for dep_id in task.depends_on
+                    )
+                else:
+                    ready = all(self.tasks[dep_id].status == "done" for dep_id in task.depends_on)
+                if not ready:
                     continue
 
                 cfg = self.machine._states.get(task.state)
@@ -586,8 +662,25 @@ class _RunSession:
                 continue
             return wave
 
+    def _build_graph_view(self) -> GraphView:
+        snapshots = {
+            tid: TaskSnapshot(
+                id=t.id,
+                state=t.state,
+                status=t.status,
+                parent_id=t.parent_id,
+                depth=t.depth,
+                depends_on=tuple(t.depends_on),
+                error=t.error,
+                metadata=deepcopy(t.metadata),
+                has_output=(t.output is not None or t.spilled_artifact_id is not None),
+            )
+            for tid, t in self.tasks.items()
+        }
+        return GraphView(snapshots)
+
     def _execute_task(
-        self, task_snapshot: Task, deps: dict[str, Any]
+        self, task_snapshot: Task, deps: dict[str, Any], graph: GraphView
     ) -> tuple[Transition, float, Usage]:
         start = time.perf_counter()
         cfg = self.machine._states.get(task_snapshot.state)
@@ -605,6 +698,7 @@ class _RunSession:
             task_id=task_snapshot.id,
             run_id=self.run_id,
             emit_fn=self.emit,
+            graph=graph,
         )
         try:
             result = cfg.fn(task_snapshot, deps, ctx)
@@ -622,7 +716,307 @@ class _RunSession:
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         return transition, elapsed_ms, ctx.recorded_usage()
 
-    def _apply_transition(self, task: Task, transition: Transition) -> None:
+    @staticmethod
+    def _has_active_consumer(candidate_tasks: dict[str, Task], target_id: str) -> bool:
+        for task in candidate_tasks.values():
+            if task.id == target_id:
+                continue
+            if task.status not in ("pending", "running", "waiting", "suspended"):
+                continue
+            if (
+                target_id in task.depends_on
+                or target_id in task.wait_for
+                or task.continuation_id == target_id
+            ):
+                return True
+        return False
+
+    def _prune_orphans_in_candidate(
+        self,
+        candidate_tasks: dict[str, Task],
+        initial_ids: list[str],
+        *,
+        removed_from: str,
+        staged_events: list[tuple[EventType, str | None, dict[str, Any]]],
+    ) -> None:
+        children_by_parent: dict[str, list[str]] = {}
+        for tid, t in candidate_tasks.items():
+            if t.parent_id is not None:
+                children_by_parent.setdefault(t.parent_id, []).append(tid)
+
+        queue: list[str] = list(initial_ids)
+        while queue:
+            cand_id = queue.pop(0)
+            if cand_id == self.root_task_id:
+                continue
+            cand = candidate_tasks.get(cand_id)
+            if cand is None or cand.status not in ("pending", "running", "waiting", "suspended"):
+                continue
+            if self._has_active_consumer(candidate_tasks, cand_id):
+                continue
+
+            cand.status = "cancelled"
+            cand.suspend_reason = None
+            staged_events.append(
+                (
+                    "task_cancelled",
+                    cand.id,
+                    {"reason": f"orphan_pruned_from:{removed_from}"},
+                )
+            )
+            staged_events.append(
+                (
+                    "branch_pruned",
+                    cand.id,
+                    {"reason": "orphan_pruned", "removed_from": removed_from},
+                )
+            )
+
+            for dep_id in cand.depends_on:
+                queue.append(dep_id)
+            for wf_id in cand.wait_for:
+                queue.append(wf_id)
+            if cand.continuation_id is not None:
+                queue.append(cand.continuation_id)
+            for child_id in children_by_parent.get(cand.id, ()):
+                queue.append(child_id)
+
+    def _prune_branch_in_candidate(
+        self,
+        candidate_tasks: dict[str, Task],
+        root_id: str,
+        *,
+        reason: str,
+        staged_events: list[tuple[EventType, str | None, dict[str, Any]]],
+    ) -> None:
+        if root_id not in candidate_tasks:
+            raise _GraphEditError(f"PruneBranch target {root_id!r} does not exist")
+        if root_id == self.root_task_id:
+            raise _GraphEditError("Cannot prune root task")
+
+        children_by_parent: dict[str, list[str]] = {}
+        for tid, t in candidate_tasks.items():
+            if t.parent_id is not None:
+                children_by_parent.setdefault(t.parent_id, []).append(tid)
+
+        queue: list[str] = [root_id]
+        visited: set[str] = set()
+        cancelled_ids: list[str] = []
+        while queue:
+            tid = queue.pop(0)
+            if tid in visited:
+                continue
+            visited.add(tid)
+            t = candidate_tasks.get(tid)
+            if t is None:
+                continue
+            for child_id in children_by_parent.get(tid, ()):
+                if child_id not in visited:
+                    queue.append(child_id)
+            if t.continuation_id is not None and t.continuation_id not in visited:
+                queue.append(t.continuation_id)
+            for wf_id in t.wait_for:
+                if wf_id not in visited:
+                    queue.append(wf_id)
+
+            if t.status in ("pending", "running", "waiting", "suspended"):
+                t.status = "cancelled"
+                t.suspend_reason = None
+                cancelled_ids.append(t.id)
+                staged_events.append(
+                    ("task_cancelled", t.id, {"reason": reason})
+                )
+
+        staged_events.append(
+            (
+                "branch_pruned",
+                root_id,
+                {"reason": reason, "cancelled_task_ids": cancelled_ids},
+            )
+        )
+
+    def _apply_graph_edits(
+        self,
+        emitting_task_id: str,
+        edits: list[GraphEdit],
+    ) -> tuple[Literal["ok", "budget_exceeded", "rejected"], str | None]:
+        if not edits:
+            return "ok", None
+
+        candidate_tasks = {tid: t.model_copy(deep=True) for tid, t in self.tasks.items()}
+        candidate_task_seq = self.task_seq
+        staged_events: list[tuple[EventType, str | None, dict[str, Any]]] = []
+
+        try:
+            for edit in edits:
+                if isinstance(edit, AddTask):
+                    parent_id = edit.parent_id if edit.parent_id is not None else emitting_task_id
+                    parent = candidate_tasks.get(parent_id)
+                    if parent is None:
+                        raise _GraphEditError(f"AddTask parent {parent_id!r} does not exist")
+                    depth = parent.depth + 1
+                    if depth > self.budget.max_depth:
+                        raise _GraphEditBudgetError(f"max_depth={self.budget.max_depth} exceeded")
+                    if len(candidate_tasks) + 1 > self.budget.max_tasks:
+                        raise _GraphEditBudgetError(f"max_tasks={self.budget.max_tasks} exceeded")
+
+                    spec = edit.spec
+                    if spec.id is not None:
+                        if spec.id in candidate_tasks:
+                            raise _GraphEditError(f"Duplicate task id: {spec.id!r}")
+                        new_id = spec.id
+                    else:
+                        while True:
+                            candidate_task_seq += 1
+                            cand_id = f"task_{candidate_task_seq}"
+                            if cand_id not in candidate_tasks:
+                                new_id = cand_id
+                                break
+
+                    deps = list(dict.fromkeys(spec.depends_on))
+                    for dep_id in deps:
+                        if dep_id == new_id:
+                            raise _GraphEditError(f"Task {new_id!r} cannot depend on itself")
+                        if dep_id not in candidate_tasks:
+                            raise _GraphEditError(
+                                f"Task {new_id!r} depends on unknown task {dep_id!r}"
+                            )
+
+                    cfg = self.machine._states.get(spec.state)
+                    new_task = Task(
+                        id=new_id,
+                        state=spec.state,
+                        input=deepcopy(spec.input),
+                        depends_on=deps,
+                        parent_id=parent_id,
+                        depth=depth,
+                        dedup_key=spec.dedup_key,
+                        on_dep_failure=spec.on_dep_failure,
+                        deterministic=bool(cfg.deterministic) if cfg is not None else False,
+                        metadata=deepcopy(spec.metadata),
+                    )
+                    candidate_tasks[new_id] = new_task
+                    staged_events.append(
+                        (
+                            "task_enqueued",
+                            new_id,
+                            {
+                                "state": new_task.state,
+                                "depth": new_task.depth,
+                                "parent_id": parent_id,
+                                "via_graph_edit": True,
+                            },
+                        )
+                    )
+
+                elif isinstance(edit, UpdateTask):
+                    target = candidate_tasks.get(edit.task_id)
+                    if target is None:
+                        raise _GraphEditError(f"UpdateTask target {edit.task_id!r} does not exist")
+                    if target.status != "pending":
+                        raise _GraphEditError(
+                            f"UpdateTask target {edit.task_id!r} has status {target.status!r}; expected 'pending'"
+                        )
+                    updated_fields: dict[str, Any] = {}
+                    if edit.input is not None:
+                        target.input.update(deepcopy(edit.input))
+                        updated_fields["input_keys"] = sorted(edit.input.keys())
+                    if edit.metadata is not None:
+                        target.metadata.update(deepcopy(edit.metadata))
+                        updated_fields["metadata_keys"] = sorted(edit.metadata.keys())
+                    staged_events.append(("task_updated", target.id, updated_fields))
+
+                elif isinstance(edit, AddDep):
+                    target = candidate_tasks.get(edit.task_id)
+                    if target is None:
+                        raise _GraphEditError(f"AddDep target {edit.task_id!r} does not exist")
+                    if edit.dep_id not in candidate_tasks:
+                        raise _GraphEditError(f"AddDep dependency {edit.dep_id!r} does not exist")
+                    if edit.task_id == edit.dep_id:
+                        raise _GraphEditError(f"Task {edit.task_id!r} cannot depend on itself")
+                    if target.status not in ("pending", "waiting"):
+                        raise _GraphEditError(
+                            f"AddDep target {edit.task_id!r} has status {target.status!r}; expected 'pending' or 'waiting'"
+                        )
+                    if edit.dep_id not in target.depends_on:
+                        target.depends_on.append(edit.dep_id)
+                    staged_events.append(("dep_added", edit.task_id, {"dep_id": edit.dep_id}))
+
+                elif isinstance(edit, RemoveDep):
+                    target = candidate_tasks.get(edit.task_id)
+                    if target is None:
+                        raise _GraphEditError(f"RemoveDep target {edit.task_id!r} does not exist")
+                    if target.status not in ("pending", "waiting", "suspended"):
+                        raise _GraphEditError(
+                            f"RemoveDep target {edit.task_id!r} has status {target.status!r}"
+                        )
+                    if edit.dep_id not in target.depends_on:
+                        raise _GraphEditError(
+                            f"Task {edit.task_id!r} does not depend on {edit.dep_id!r}"
+                        )
+                    target.depends_on = [d for d in target.depends_on if d != edit.dep_id]
+                    staged_events.append(
+                        (
+                            "dep_removed",
+                            edit.task_id,
+                            {"dep_id": edit.dep_id, "prune_orphans": edit.prune_orphans},
+                        )
+                    )
+                    if edit.prune_orphans:
+                        self._prune_orphans_in_candidate(
+                            candidate_tasks,
+                            [edit.dep_id],
+                            removed_from=edit.task_id,
+                            staged_events=staged_events,
+                        )
+
+                elif isinstance(edit, PruneBranch):
+                    self._prune_branch_in_candidate(
+                        candidate_tasks,
+                        edit.task_id,
+                        reason=edit.reason,
+                        staged_events=staged_events,
+                    )
+
+            try:
+                self._validate_no_cycles(candidate_tasks)
+            except ValueError as exc:
+                raise _GraphEditError(str(exc)) from exc
+
+        except _GraphEditBudgetError as exc:
+            self.tasks[emitting_task_id].status = "pending"
+            self.budget_exceeded = True
+            return "budget_exceeded", str(exc)
+        except _GraphEditError as exc:
+            return "rejected", str(exc)
+
+        self.tasks.clear()
+        self.tasks.update(candidate_tasks)
+        self.task_seq = candidate_task_seq
+        for ev_type, ev_tid, ev_payload in staged_events:
+            self.emit(ev_type, task_id=ev_tid, payload=ev_payload)
+        return "ok", None
+
+    def _apply_transition(self, task_id: str, transition: Transition) -> None:
+        if transition.graph_edits:
+            edit_status, edit_err = self._apply_graph_edits(task_id, transition.graph_edits)
+            if edit_status == "budget_exceeded":
+                return
+            if edit_status == "rejected":
+                task = self.tasks[task_id]
+                task.status = "failed"
+                task.error = f"GraphEdit rejected: {edit_err}"
+                self.emit(
+                    "task_failed",
+                    task_id=task.id,
+                    payload={"error": task.error, "graph_edit_error": True},
+                )
+                return
+
+        task = self.tasks[task_id]
+        if task.status == "cancelled":
+            return
+
         if transition.metadata:
             task.metadata.update(transition.metadata)
 
@@ -770,16 +1164,14 @@ class _RunSession:
         return False
 
     def run_loop(self) -> RunResult:
-        root_task = self.tasks[self.root_task_id]
-
         with ThreadPoolExecutor(max_workers=self.max_concurrent) as executor:
-            while root_task.status not in ("done", "failed", "cancelled"):
+            while self.tasks[self.root_task_id].status not in ("done", "failed", "cancelled"):
                 if self._wall_clock_exceeded() or self._usage_budget_exceeded():
                     self.budget_exceeded = True
                     break
 
                 wave = self._select_ready_wave()
-                if root_task.status in ("done", "failed", "cancelled"):
+                if self.tasks[self.root_task_id].status in ("done", "failed", "cancelled"):
                     break
                 if not wave:
                     break
@@ -788,7 +1180,6 @@ class _RunSession:
                     self.budget_exceeded = True
                     break
 
-                futures: list[tuple[Task, Future[tuple[Transition, float, Usage]]]] = []
                 for task in wave:
                     task.status = "running"
                     task.attempts += 1
@@ -797,12 +1188,34 @@ class _RunSession:
                         task_id=task.id,
                         payload={"state": task.state, "attempt": task.attempts},
                     )
-                    deps = {dep_id: self.tasks[dep_id].output for dep_id in task.depends_on}
-                    snapshot = task.model_copy(deep=True)
-                    futures.append((task, executor.submit(self._execute_task, snapshot, deps)))
 
-                for task, future in futures:
+                wave_graph = self._build_graph_view()
+                futures: list[tuple[str, Future[tuple[Transition, float, Usage]]]] = []
+                for task in wave:
+                    if task.on_dep_failure == "deliver":
+                        deps: dict[str, Any] = {
+                            dep_id: DepOutcome(
+                                task_id=dep_id,
+                                status=self.tasks[dep_id].status,  # type: ignore[arg-type]
+                                output=(
+                                    self.tasks[dep_id].output
+                                    if self.tasks[dep_id].status == "done"
+                                    else None
+                                ),
+                                error=self.tasks[dep_id].error,
+                            )
+                            for dep_id in task.depends_on
+                        }
+                    else:
+                        deps = {dep_id: self.tasks[dep_id].output for dep_id in task.depends_on}
+                    snapshot = task.model_copy(deep=True)
+                    futures.append(
+                        (task.id, executor.submit(self._execute_task, snapshot, deps, wave_graph))
+                    )
+
+                for task_id, future in futures:
                     transition, elapsed_ms, recorded_usage = future.result()
+                    task = self.tasks[task_id]
                     task.duration_ms += elapsed_ms
                     task.usage = task.usage.add(recorded_usage)
                     if isinstance(transition, Done) and transition.usage is not None:
@@ -816,7 +1229,7 @@ class _RunSession:
                                 payload={"reason": "ancestor_cancelled"},
                             )
                     else:
-                        self._apply_transition(task, transition)
+                        self._apply_transition(task_id, transition)
 
                 self.propagate_pops()
                 if self._usage_budget_exceeded():
@@ -826,6 +1239,7 @@ class _RunSession:
                 if self.budget_exceeded:
                     break
 
+        root_task = self.tasks[self.root_task_id]
         suspended_ids = [tid for tid, t in self.tasks.items() if t.status == "suspended"]
         failed_ids = [tid for tid, t in self.tasks.items() if t.status == "failed"]
         cancelled_ids = [tid for tid, t in self.tasks.items() if t.status == "cancelled"]

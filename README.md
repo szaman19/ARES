@@ -1,7 +1,6 @@
 # ARES
 
 **Automated Reasoning State Machines** — an execution runtime for **Propose → Verify → Refine** scientific reasoning pipelines designed to work with small local models and provide full step-by-step visibility.
-
 ---
 
 ## What It Is Suited For
@@ -19,7 +18,7 @@
 - **Blind verification:** External tools and test suites evaluate candidates without seeing the generator's prose.
 - **Parallel branching & checkpoints:** Competing branches can run concurrently with early stopping on first verified success, wave-level checkpointing, and pause/resume.
 
-For internal state-machine semantics, data contracts, and boundary rules, see [`docs/SPEC.md`](docs/SPEC.md).
+For internal state-machine semantics, data contracts, and boundary rules, see [`docs/SPEC.md`](docs/SPEC.md) and [`docs/API_CONTRACT.md`](docs/API_CONTRACT.md).
 
 ---
 
@@ -73,6 +72,31 @@ res = m.run(TaskSpec(state="plan", input={"items": [2, 3, 4]}), max_concurrent=3
 print(res.status, res.output)  # done 29
 ```
 
+### Dynamic Solver (`ares.ext.solver`)
+
+For open-ended problem solving over a mutable task graph with deterministic verification, bounded built-in tools, shared `NoteIndex` memory, and optional asymmetric planner/worker models:
+
+```python
+from ares.ext.llm import OpenAICompatClient
+from ares.ext.solver import CommandVerifier, DataSource, ProblemSpec, Solver
+from ares.ext.tools import ListDirTool, PythonExecTool, ReadFileTool, SearchTextTool
+
+planner = OpenAICompatClient(base_url="http://localhost:11434/v1", model="qwen3.8:latest", api_key="ollama")
+worker = OpenAICompatClient(base_url="http://localhost:11434/v1", model="lfm3:latest", api_key="ollama")
+
+spec = ProblemSpec(
+    goal="Find LEFT and RIGHT in data/ and compute LEFT * RIGHT + 100.",
+    data_sources=[DataSource(name="data", kind="dir", uri="data")],
+)
+verifier = CommandVerifier("python3 verify.py", result_mode="json")
+tools = [ListDirTool(["data"]), ReadFileTool(["data"]), SearchTextTool(["data"]), PythonExecTool()]
+
+res = Solver(planner_llm=planner, worker_llm=worker, tools=tools).solve(
+    spec, verifier, run_dir="/tmp/ares_solve_run"
+)
+print(res.status, res.solution, res.usage_by_role)
+```
+
 ---
 
 ## CLI & Visualization
@@ -92,6 +116,11 @@ uv run ares artifact /tmp/ares_run art_<id> --offset 0 --limit 1024
 uv run ares resume /tmp/ares_run \
   --machine examples.codegen_verify_repair.machine:build_machine
 
+# Dynamic Solver CLI (pre-flight validate, solve, resume, schema export)
+uv run ares-solve validate problem.json --verifier-cmd "python3 verify.py" --json
+uv run ares-solve solve problem.json --verifier-cmd "python3 verify.py" --run-dir /tmp/ares_solve_run --json
+uv run ares-solve schema --out-dir ./schemas
+
 # Export a checkpointed run to an interactive single-file HTML trace viewer
 uv run python -m ares.ext.viz /tmp/ares_run -o /tmp/trace.html
 ```
@@ -102,10 +131,14 @@ uv run python -m ares.ext.viz /tmp/ares_run -o /tmp/trace.html
 
 | Example | Focus | Run |
 | :--- | :--- | :--- |
+| [`examples/dynamic_solver/`](examples/dynamic_solver/run.py) | Dynamic `Solver` quickstart with `CommandVerifier`, opt-in tools, asymmetric LLM flags, and HTML trace export | `uv run python -m examples.dynamic_solver.run` |
 | [`examples/long_horizon_small_context/`](examples/long_horizon_small_context/run.py) | Bounded-context multi-hop chains vs. rolling-transcript overflow; crash/resume + `--base-url` | `uv run python -m examples.long_horizon_small_context.run` |
 | [`examples/coarse_to_fine_search/`](examples/coarse_to_fine_search/run.py) | 2-level coarse-to-fine DuckDB screening; separates 3-signal targets from 2-of-3 decoys | `uv run python -m examples.coarse_to_fine_search.run` |
 | [`examples/codegen_verify_repair/`](examples/codegen_verify_repair/run.py) | Parallel codegen, isolated `pytest` verification, and bounded refinement over failure slices | `uv run python -m examples.codegen_verify_repair.run` |
 | [`examples/repo_fix/`](examples/repo_fix/run.py) | Multi-file repository search and parallel git-worktree patching producing a verified diff | `uv run python -m examples.repo_fix.run` |
+| [`examples/alphagenome_typo_recovery.py`](examples/alphagenome_typo_recovery.py) | Minimal 152-line dynamic PDA forensic recovery of a published abstract rsID typo (`PMC13213313`) | `uv run python examples/alphagenome_typo_recovery.py` |
+| [`examples/alphagenome_lit_audit/`](examples/alphagenome_lit_audit/README.md) | Literature-vs-AlphaGenome mechanistic auditing, 4-way `qwen3.5:4b` benchmark, and dynamic XML recovery | `uv run python -m examples.alphagenome_lit_audit.run` |
+| [`examples/alphagenome_reg_design/`](examples/alphagenome_reg_design/run.py) | Motif-grammar regulatory sequence design with blinded mock AlphaGenome epistasis oracle and `dedup_key` caching | `uv run python -m examples.alphagenome_reg_design.run` |
 
 ---
 
