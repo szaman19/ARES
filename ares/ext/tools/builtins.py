@@ -283,6 +283,7 @@ class ListDirTool:
         "properties": {
             "path": {"type": "string", "default": "."},
             "glob": {"type": "string"},
+            "recursive": {"type": "boolean", "default": False},
             "max_entries": {"type": "integer", "minimum": 1, "default": 100},
         },
     }
@@ -314,24 +315,62 @@ class ListDirTool:
             return ToolResult(ok=False, error=f"Not a directory: {raw_path}")
 
         glob_pat = args.get("glob")
+        recursive = bool(args.get("recursive", False))
         cap = max(1, min(int(args.get("max_entries") or self.max_entries), self.max_entries))
         entries: list[dict[str, Any]] = []
-        children = sorted(resolved.iterdir(), key=lambda p: p.name)
-        for child in children:
-            if glob_pat and not fnmatch(child.name, str(glob_pat)):
-                continue
-            kind = "dir" if child.is_dir() else "file"
-            size = child.stat().st_size if child.is_file() else None
-            entries.append({"name": child.name, "kind": kind, "size": size})
-            if len(entries) >= cap:
-                break
+        total_seen = 0
+
+        if recursive:
+            resolved_roots = [Path(r).resolve(strict=False) for r in self.allowed_roots]
+            for root_dir, dirnames, filenames in os.walk(resolved):
+                dirnames.sort()
+                filenames.sort()
+                root_p = Path(root_dir)
+                for item_name in [*dirnames, *filenames]:
+                    child = root_p / item_name
+                    res_c = child.resolve(strict=False)
+                    if not any(res_c == r or res_c.is_relative_to(r) for r in resolved_roots):
+                        continue
+                    rel_name = str(child.relative_to(resolved))
+                    if glob_pat and not (fnmatch(child.name, str(glob_pat)) or fnmatch(rel_name, str(glob_pat))):
+                        continue
+                    total_seen += 1
+                    if len(entries) < cap:
+                        is_dir = child.is_dir()
+                        entries.append(
+                            {
+                                "name": rel_name,
+                                "kind": "dir" if is_dir else "file",
+                                "size": None if is_dir else child.stat().st_size,
+                            }
+                        )
+        else:
+            children = sorted(resolved.iterdir(), key=lambda p: p.name)
+            for child in children:
+                if glob_pat and not fnmatch(child.name, str(glob_pat)):
+                    continue
+                total_seen += 1
+                if len(entries) >= cap:
+                    continue
+                is_dir = child.is_dir()
+                entry: dict[str, Any] = {
+                    "name": child.name,
+                    "kind": "dir" if is_dir else "file",
+                    "size": None if is_dir else child.stat().st_size,
+                }
+                if is_dir:
+                    try:
+                        entry["child_count"] = sum(1 for _ in child.iterdir())
+                    except OSError:
+                        pass
+                entries.append(entry)
 
         return ToolResult(
             ok=True,
             output={
                 "path": str(resolved),
                 "entries": entries,
-                "truncated": len(children) > len(entries),
+                "truncated": total_seen > len(entries),
             },
         )
 

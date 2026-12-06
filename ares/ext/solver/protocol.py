@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -20,7 +21,61 @@ from ares.types import DepOutcome, GraphView, TaskSpec, Usage
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 _FENCE_RE = re.compile(r"```(?:json)?\s*\n?(.*?)\n?```", re.DOTALL | re.IGNORECASE)
 
-DEFAULT_MAX_PROMPT_CHARS = 12_000
+DEFAULT_MAX_PROMPT_CHARS: int | None = None
+
+
+class TaskMessageDraft(BaseModel):
+    """Structured message emitted by a worker or child task to the replanner or parent task."""
+
+    to: Literal["replanner", "parent"] = "replanner"
+    kind: Literal["dead_end", "discovery", "blocked", "request_steering", "child_report"] = "discovery"
+    summary: str
+    suggested_prune_ids: list[str] = Field(default_factory=list)
+    artifact_refs: list[str] = Field(default_factory=list)
+
+
+class TaskMessage(TaskMessageDraft):
+    """Delivered communication packet with sender identity and wave metadata."""
+
+    msg_id: str
+    from_task_id: str
+    wave: int = 1
+
+
+class TaskDirective(BaseModel):
+    """Targeted steering instruction pushed from Replanner to a pending or downstream task."""
+
+    target_task_id: str
+    instruction_delta: str
+
+
+class RunOutcomeEntry(BaseModel):
+    """Compact cross-wave execution outcome record used for contrastive replanning."""
+
+    entry_id: str
+    task_id: str
+    wave: int = 1
+    kind: Literal["verified_pass", "verified_fail", "task_fail", "escalation"]
+    candidate_key: str | None = None
+    candidate_preview: str | None = None
+    score: float | None = None
+    diagnostics: str = ""
+    worker_summary: str | None = None
+
+
+def canonical_candidate_key(candidate: Any) -> str:
+    """Compute a deterministic canonical key for candidate deduplication across waves."""
+    if isinstance(candidate, str):
+        normalized = candidate.strip()
+    else:
+        try:
+            normalized = json.dumps(candidate, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+        except TypeError:
+            normalized = str(candidate)
+    if len(normalized) <= 160:
+        return normalized
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:24]
+    return f"sha256:{digest}"
 
 
 class InputRequestDraft(BaseModel):
@@ -88,6 +143,7 @@ class WorkerAction(BaseModel):
     action: Literal[
         "tool_call",
         "propose",
+        "escalate",
         "enqueue_subtask",
         "drop_dep",
         "ask_user",
@@ -102,6 +158,7 @@ class WorkerAction(BaseModel):
     prune_orphans: bool = True
     prune_task_id: str | None = None
     note: NoteDraft | None = None
+    message: TaskMessageDraft | None = None
     input_request: InputRequestDraft | None = None
     error: str | None = None
 
@@ -126,11 +183,13 @@ class WorkerAction(BaseModel):
 
 
 class ReplanDecision(BaseModel):
-    """Wave-level adaptation emitted by ``replan``."""
+    """Wave-level or interrupt-driven adaptation emitted by ``replan``."""
 
-    action: Literal["spawn_wave", "propose", "ask_user", "stop", "fail"] = "stop"
+    action: Literal["tool_call", "spawn_wave", "steer", "propose", "ask_user", "stop", "fail"] = "stop"
     summary: str = ""
+    tool_call: ToolCallSpec | None = None
     prune_task_ids: list[str] = Field(default_factory=list)
+    directives: list[TaskDirective] = Field(default_factory=list)
     tasks: list[PlannedTask] = Field(default_factory=list)
     candidate: Any = None
     note: NoteDraft | None = None
@@ -138,7 +197,9 @@ class ReplanDecision(BaseModel):
     error: str | None = None
 
 
-def _clip(text: str, max_chars: int) -> str:
+def _clip(text: str, max_chars: int | None) -> str:
+    if max_chars is None:
+        return text
     if max_chars <= 0:
         return ""
     if len(text) <= max_chars:
@@ -198,44 +259,105 @@ def _format_tools_summary(tools: Sequence[Tool]) -> list[dict[str, Any]]:
     ]
 
 
-def _format_notes_summary(note_hits: Sequence[NoteHit]) -> list[dict[str, Any]]:
-    return [
-        {
+def _format_notes_summary(
+    note_hits: Sequence[NoteHit],
+    *,
+    field_max_chars: int | None = 800,
+) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for h in list(note_hits)[:6]:
+        summary_val = h.note.summary if field_max_chars is None else _clip(h.note.summary, field_max_chars)
+        entry: dict[str, Any] = {
             "note_id": h.note.note_id,
-            "title": _clip(h.note.title, 100),
-            "summary": _clip(h.note.summary, 280),
+            "title": h.note.title if field_max_chars is None else _clip(h.note.title, 160),
+            "summary": summary_val,
             "tags": h.note.tags[:6],
             "artifact_refs": h.note.artifact_refs[:6],
             "parent_note_id": h.note.parent_note_id,
             "score": h.score,
         }
-        for h in list(note_hits)[:6]
-    ]
+        meta = h.note.metadata or {}
+        if "grounded_by_tools" in meta:
+            entry["grounded_by_tools"] = bool(meta["grounded_by_tools"])
+        if meta.get("tools_used"):
+            entry["tools_used"] = list(meta["tools_used"])[:4]
+        if meta.get("last_tool_output"):
+            raw_out = str(meta["last_tool_output"])
+            entry["last_tool_output"] = raw_out if field_max_chars is None else _clip(raw_out, field_max_chars)
+        formatted.append(entry)
+    return formatted
+
+
+def summarize_tool_trace(
+    tool_trace: Sequence[dict[str, Any]],
+    store: ArtifactStore | None = None,
+    *,
+    task_id: str = "task",
+    output_max_chars: int | None = 1200,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Build a bounded tool evidence digest and optionally spill full trace to ArtifactStore."""
+    if not tool_trace:
+        return [], None
+
+    trace_ref_id: str | None = None
+    if store is not None:
+        serialized = json.dumps(list(tool_trace), ensure_ascii=False, default=str)
+        if len(serialized.encode("utf-8")) > 1024:
+            ref = store.put_text(
+                serialized,
+                mime_type="application/json",
+                name=f"tool_trace_{task_id}.json",
+            )
+            trace_ref_id = ref.ref_id
+
+    compact: list[dict[str, Any]] = []
+    for item in list(tool_trace)[-4:]:
+        raw_out = str(item.get("output") or "") if item.get("output") is not None else None
+        out_val = raw_out if (raw_out is None or output_max_chars is None) else _clip(raw_out, output_max_chars)
+        compact.append(
+            {
+                "tool": item.get("tool"),
+                "ok": bool(item.get("ok")),
+                "output": out_val,
+                "error": _clip(str(item.get("error") or ""), 240) if item.get("error") else None,
+                "artifacts": list(item.get("artifacts") or [])[:4],
+            }
+        )
+    return compact, trace_ref_id
 
 
 def build_bounded_prompt(
     sections: Sequence[tuple[str, Any]],
     *,
-    max_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    max_chars: int | None = None,
 ) -> str:
-    """Serialize prompt sections under a strict O(1) ``max_chars`` ceiling."""
+    """Serialize prompt sections proportionally, or without hard clipping when ``max_chars`` is None."""
+    serialized_sections: list[tuple[str, str]] = []
+    for label, value in sections:
+        body = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+        serialized_sections.append((label, body))
+
+    if not serialized_sections:
+        return ""
+
+    if max_chars is None or max_chars <= 0:
+        return "\n\n".join(f"## {label}\n{body}" for label, body in serialized_sections)
+
     rendered_parts: list[str] = []
     remaining = max_chars
-    n_sections = max(1, len(sections))
+    n_sections = len(serialized_sections)
 
-    for idx, (label, value) in enumerate(sections):
+    for idx, (label, body) in enumerate(serialized_sections):
         if remaining <= 32:
             break
-        if isinstance(value, str):
-            body = value
-        else:
-            body = json.dumps(value, ensure_ascii=False, default=str)
-        slots_left = max(1, n_sections - idx)
-        fair_share = max(200, (remaining - (slots_left - 1) * 40) // slots_left)
-        if idx == n_sections - 1:
-            fair_share = remaining
         header = f"## {label}\n"
-        budget_for_body = max(40, min(remaining, fair_share) - len(header) - 2)
+        slots_left = max(1, n_sections - idx)
+        # Dynamic slack allocation: smaller sections take only what they need, preserving budget for larger sections
+        target_share = max(200, (remaining - (slots_left - 1) * 40) // slots_left)
+        if idx == n_sections - 1 or len(body) + len(header) + 2 <= target_share:
+            budget_for_body = max(40, remaining - len(header) - 2)
+        else:
+            budget_for_body = max(40, min(remaining, target_share) - len(header) - 2)
         part = header + _clip(body, budget_for_body)
         rendered_parts.append(part)
         remaining -= len(part) + 2
@@ -401,13 +523,56 @@ def _parse_model_response(
     raise ValueError(f"Expected JSON object for {model_cls.__name__}, got {type(decoded).__name__}")
 
 
+def _prompt_budget_for_body(max_prompt_chars: int | None, system_prompt: str) -> int | None:
+    if max_prompt_chars is None or max_prompt_chars <= 0:
+        return None
+    return max(512, max_prompt_chars - len(system_prompt) - 100)
+
+
+def _format_outcome_entries(entries: Sequence[RunOutcomeEntry], *, diag_max_chars: int | None = 500) -> list[dict[str, Any]]:
+    formatted: list[dict[str, Any]] = []
+    for e in entries:
+        item: dict[str, Any] = {
+            "entry_id": e.entry_id,
+            "task_id": e.task_id,
+            "wave": e.wave,
+            "kind": e.kind,
+        }
+        if e.candidate_preview is not None:
+            item["candidate"] = e.candidate_preview
+        if e.score is not None:
+            item["score"] = e.score
+        if e.diagnostics:
+            item["diagnostics"] = e.diagnostics if diag_max_chars is None else _clip(e.diagnostics, diag_max_chars)
+        if e.worker_summary:
+            item["worker_summary"] = e.worker_summary if diag_max_chars is None else _clip(e.worker_summary, diag_max_chars)
+        formatted.append(item)
+    return formatted
+
+
+def _format_task_messages(messages: Sequence[TaskMessage], *, summary_max_chars: int | None = 500) -> list[dict[str, Any]]:
+    return [
+        {
+            "msg_id": m.msg_id,
+            "from_task_id": m.from_task_id,
+            "to": m.to,
+            "kind": m.kind,
+            "wave": m.wave,
+            "summary": m.summary if summary_max_chars is None else _clip(m.summary, summary_max_chars),
+            "suggested_prune_ids": list(m.suggested_prune_ids)[:6],
+            "artifact_refs": list(m.artifact_refs)[:6],
+        }
+        for m in messages
+    ]
+
+
 def run_plan_step(
     planner_llm: LLMClient,
     spec: ProblemSpec,
     *,
     tools: Sequence[Tool] = (),
     note_hits: Sequence[NoteHit] = (),
-    max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
 ) -> tuple[PlanDecision, Usage]:
     """Run a single Planner LLM call and return a validated ``PlanDecision`` + ``Usage``."""
     system_prompt = (
@@ -421,9 +586,10 @@ def run_plan_step(
         ("AvailableTools", _format_tools_summary(tools)),
     ]
     if note_hits:
-        sections.append(("RelevantNotes", _format_notes_summary(note_hits)))
+        note_limit = None if max_prompt_chars is None else max(200, max_prompt_chars // 24)
+        sections.append(("RelevantNotes", _format_notes_summary(note_hits, field_max_chars=note_limit)))
 
-    user_prompt = build_bounded_prompt(sections, max_chars=max_prompt_chars - len(system_prompt) - 100)
+    user_prompt = build_bounded_prompt(sections, max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt))
 
     messages = [LLMMessage(role="user", content=user_prompt)]
     total_usage = Usage()
@@ -467,12 +633,15 @@ def run_worker_tool_loop(
     instructions: str,
     deps_summary: Any = None,
     graph_summary: Any = None,
+    directives: Sequence[str] = (),
+    child_messages: Sequence[TaskMessage] = (),
+    duplicate_candidate_checker: Callable[[Any], str | None] | None = None,
     tools: Sequence[Tool] = (),
     note_index: NoteIndex | None = None,
     store: ArtifactStore | None = None,
     run_dir: Path | None = None,
-    max_tool_steps: int = 6,
-    max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    max_tool_steps: int = 8,
+    max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
 ) -> tuple[WorkerAction, list[dict[str, Any]], Usage]:
     """Run a bounded single-task worker loop supporting tool calls inside an ARES task frame."""
     tool_map = {t.name: t for t in tools}
@@ -484,11 +653,15 @@ def run_worker_tool_loop(
         "Return JSON matching WorkerAction. Use action='tool_call' with "
         "tool_call={\"name\": ..., \"args\": {...}} to inspect data or run tools; "
         "when ready, return action='propose' with candidate=..., "
+        "action='escalate' with message={\"to\": \"replanner\"|\"parent\", \"kind\": \"dead_end\"|\"discovery\"|\"blocked\"|\"request_steering\", \"summary\": ...} "
+        "to wake the replanner or report to parent mid-wave, "
         "or action='enqueue_subtask'|'drop_dep'|'ask_user'|'note_only'|'fail'. "
-        "Never attempt to prune unrelated sibling branches."
+        "Never attempt to prune unrelated sibling branches directly."
     )
 
     note_hits = note_index.search(instructions or spec.goal, limit=5) if note_index is not None else []
+    note_field_max = None if max_prompt_chars is None else max(200, max_prompt_chars // 24)
+    trace_out_max = None if max_prompt_chars is None else max(400, min(2000, max_prompt_chars // 6))
     tool_trace: list[dict[str, Any]] = []
     total_usage = Usage()
     repair_hint: str | None = None
@@ -498,12 +671,16 @@ def run_worker_tool_loop(
             ("Problem", _format_problem_summary(spec)),
             ("Task", {"task_id": task_id, "instructions": instructions}),
         ]
+        if directives:
+            sections.append(("ReplannerDirectives", list(directives)))
+        if child_messages:
+            sections.append(("ChildMessages", _format_task_messages(child_messages)))
         if deps_summary:
             sections.append(("Dependencies", deps_summary))
         if graph_summary:
             sections.append(("GraphContext", graph_summary))
         if note_hits:
-            sections.append(("RelevantNotes", _format_notes_summary(note_hits)))
+            sections.append(("RelevantNotes", _format_notes_summary(note_hits, field_max_chars=note_field_max)))
         if tools:
             sections.append(("Tools", _format_tools_summary(tools)))
         if tool_trace:
@@ -511,8 +688,10 @@ def run_worker_tool_loop(
         if repair_hint:
             sections.append(("Correction", repair_hint))
 
-        budget_chars = max(512, max_prompt_chars - len(system_prompt) - 100)
-        user_prompt = build_bounded_prompt(sections, max_chars=budget_chars)
+        user_prompt = build_bounded_prompt(
+            sections,
+            max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
+        )
 
         resp = worker_llm.complete(
             [LLMMessage(role="user", content=user_prompt)],
@@ -539,6 +718,29 @@ def run_worker_tool_loop(
                     total_usage,
                 )
             continue
+
+        if parsed.action == "propose" and duplicate_candidate_checker is not None:
+            dup_reason = duplicate_candidate_checker(parsed.candidate)
+            if dup_reason is not None:
+                if step >= max_tool_steps:
+                    return (
+                        WorkerAction(
+                            action="escalate",
+                            summary=dup_reason,
+                            message=TaskMessageDraft(
+                                to="replanner",
+                                kind="dead_end",
+                                summary=dup_reason,
+                            ),
+                        ),
+                        tool_trace,
+                        total_usage,
+                    )
+                repair_hint = (
+                    f"{dup_reason} Do NOT re-propose an already-tested or in-flight candidate; "
+                    "run tools to find an UNTESTED candidate or emit action='escalate'."
+                )
+                continue
 
         if parsed.action != "tool_call":
             return parsed, tool_trace, total_usage
@@ -571,10 +773,14 @@ def run_worker_tool_loop(
             "tool": tc.name if tc is not None else None,
             "args": tc.args if tc is not None else {},
             "ok": tool_res.ok,
-            "output": _clip(json.dumps(tool_res.output, ensure_ascii=False, default=str), 1000)
+            "output": (
+                json.dumps(tool_res.output, ensure_ascii=False, default=str)
+                if trace_out_max is None
+                else _clip(json.dumps(tool_res.output, ensure_ascii=False, default=str), trace_out_max)
+            )
             if tool_res.output is not None
             else None,
-            "error": _clip(tool_res.error, 300) if tool_res.error else None,
+            "error": _clip(tool_res.error, 400) if tool_res.error else None,
             "artifacts": [a.ref_id for a in tool_res.artifacts],
         }
         tool_trace.append(trace_entry)
@@ -594,17 +800,38 @@ def run_replan_step(
     dep_outcomes: dict[str, DepOutcome],
     note_hits: Sequence[NoteHit] = (),
     best_verification: VerificationResult | None = None,
+    best_runs: Sequence[RunOutcomeEntry] = (),
+    failing_runs: Sequence[RunOutcomeEntry] = (),
+    inbox_messages: Sequence[TaskMessage] = (),
+    pending_tasks: Sequence[dict[str, Any]] = (),
+    trigger: str = "wave_complete",
     guidance: str | None = None,
     tools: Sequence[Tool] = (),
-    max_prompt_chars: int = DEFAULT_MAX_PROMPT_CHARS,
+    store: ArtifactStore | None = None,
+    run_dir: Path | None = None,
+    task_id: str = "replan",
+    max_tool_steps: int = 3,
+    max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
 ) -> tuple[ReplanDecision, Usage]:
-    """Run a single Replanner LLM call over bounded GraphView, DepOutcomes, and NoteHits."""
+    """Run an event-driven contrastive Replanner loop over BestRuns, FailingRuns, TaskInbox, and GraphView."""
+    tool_map = {t.name: t for t in tools}
+    active_store = store if store is not None else ArtifactStore()
+    tool_ctx = ToolContext(store=active_store, task_id=task_id, run_dir=run_dir)
+
     system_prompt = (
-        "You are the ARES Replanner. Inspect completed/failed branch outcomes and shared notes. "
-        "Return JSON matching ReplanDecision with action='propose' (synthesizing candidate=...), "
-        "action='spawn_wave' (with tasks=[...]), action='ask_user', or action='stop'. "
-        "Optionally specify prune_task_ids=[...] to cancel stalled sibling branches."
+        "You are the ARES Replanner (event-driven coordinator). Contrast BestRuns vs FailingRuns across all waves, "
+        "read TaskInbox escalations from workers/children, and inspect shared notes (prefer grounded_by_tools=true). "
+        "Never re-propose or re-test candidates already listed in FailingRuns/BestRuns. "
+        "You may: (1) use action='tool_call' to spot-check directly; "
+        "(2) use action='steer' with prune_task_ids=[...] and/or directives=[{\"target_task_id\": ..., \"instruction_delta\": ...}] "
+        "to prune dead siblings and steer PendingSiblings mid-wave; "
+        "(3) use action='spawn_wave' with tasks=[...] (plus optional prune_task_ids/directives); "
+        "(4) use action='propose' with candidate=...; or action='ask_user'|'stop'."
     )
+
+    note_field_max = None if max_prompt_chars is None else max(200, max_prompt_chars // 24)
+    dep_out_max = None if max_prompt_chars is None else max(400, min(1400, max_prompt_chars // 10))
+    diag_max = None if max_prompt_chars is None else max(200, min(500, max_prompt_chars // 20))
 
     graph_summary = [
         {
@@ -612,74 +839,167 @@ def run_replan_step(
             "state": s.state,
             "status": s.status,
             "depends_on": list(s.depends_on),
-            "error": _clip(s.error, 140) if s.error else None,
+            "error": _clip(s.error, 200) if s.error else None,
         }
-        for s in graph_view.tasks()[:24]
+        for s in graph_view.tasks()[:28]
     ]
     outcomes_summary = {
         k: {
             "status": v.status,
-            "output": _clip(json.dumps(v.output, ensure_ascii=False, default=str), 300)
+            "output": (
+                json.dumps(v.output, ensure_ascii=False, default=str)
+                if dep_out_max is None
+                else _clip(json.dumps(v.output, ensure_ascii=False, default=str), dep_out_max)
+            )
             if v.output is not None
             else None,
-            "error": _clip(v.error, 140) if v.error else None,
+            "error": _clip(v.error, 240) if v.error else None,
         }
         for k, v in list(dep_outcomes.items())[:16]
     }
 
-    sections: list[tuple[str, Any]] = [
-        ("Problem", _format_problem_summary(spec)),
-        ("DepOutcomes", outcomes_summary),
-        ("GraphSummary", graph_summary),
-    ]
-    if note_hits:
-        sections.append(("NoteHits", _format_notes_summary(note_hits)))
-    if best_verification is not None:
-        sections.append(
-            (
-                "BestVerification",
-                {
-                    "passed": best_verification.passed,
-                    "score": best_verification.score,
-                    "diagnostics": _clip(str(best_verification.diagnostics), 300),
-                },
-            )
-        )
-    if guidance:
-        sections.append(("CallerGuidance", guidance))
-    if tools:
-        sections.append(("AvailableTools", _format_tools_summary(tools)))
-
-    user_prompt = build_bounded_prompt(sections, max_chars=max_prompt_chars - len(system_prompt) - 100)
-    messages = [LLMMessage(role="user", content=user_prompt)]
+    replan_tool_trace: list[dict[str, Any]] = []
     total_usage = Usage()
     last_err: Exception | None = None
+    eff_steps = max(0, max_tool_steps) if tools else 0
 
-    for attempt in range(2):
-        resp = planner_llm.complete(
-            messages,
-            system=system_prompt,
-            response_model=ReplanDecision,
-            temperature=0.0,
-        )
-        total_usage = total_usage.add(_usage_from_llm(resp))
-        try:
-            parsed = _parse_model_response(
-                resp,
-                ReplanDecision,
-                plain_text_fallback=lambda txt: ReplanDecision(action="propose", candidate=txt),
+    for step in range(eff_steps + 1):
+        sections: list[tuple[str, Any]] = [
+            ("Problem", _format_problem_summary(spec)),
+            ("Trigger", trigger),
+        ]
+        if best_runs:
+            sections.append(("BestRuns", _format_outcome_entries(best_runs, diag_max_chars=diag_max)))
+        elif best_verification is not None:
+            raw_diag = str(best_verification.diagnostics)
+            sections.append(
+                (
+                    "BestVerification",
+                    {
+                        "passed": best_verification.passed,
+                        "score": best_verification.score,
+                        "diagnostics": raw_diag if diag_max is None else _clip(raw_diag, diag_max),
+                    },
+                )
             )
-            assert isinstance(parsed, ReplanDecision)
+        if failing_runs:
+            sections.append(("FailingRuns", _format_outcome_entries(failing_runs, diag_max_chars=diag_max)))
+        if inbox_messages:
+            sections.append(("TaskInbox", _format_task_messages(inbox_messages, summary_max_chars=diag_max)))
+        if pending_tasks:
+            sections.append(("PendingSiblings", list(pending_tasks)[:16]))
+        if outcomes_summary:
+            sections.append(("DepOutcomes", outcomes_summary))
+        sections.append(("GraphSummary", graph_summary))
+        if note_hits:
+            sections.append(("NoteHits", _format_notes_summary(note_hits, field_max_chars=note_field_max)))
+        if guidance:
+            sections.append(("CallerGuidance", guidance))
+        if tools:
+            sections.append(("AvailableTools", _format_tools_summary(tools)))
+        if replan_tool_trace:
+            sections.append(("ReplannerToolTrace", replan_tool_trace[-3:]))
+
+        user_prompt = build_bounded_prompt(
+            sections,
+            max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
+        )
+        messages = [LLMMessage(role="user", content=user_prompt)]
+
+        parsed: ReplanDecision | None = None
+        for attempt in range(2):
+            resp = planner_llm.complete(
+                messages,
+                system=system_prompt,
+                response_model=ReplanDecision,
+                temperature=0.0,
+            )
+            total_usage = total_usage.add(_usage_from_llm(resp))
+            try:
+                cand_parsed = _parse_model_response(
+                    resp,
+                    ReplanDecision,
+                    plain_text_fallback=lambda txt: ReplanDecision(action="propose", candidate=txt),
+                )
+                assert isinstance(cand_parsed, ReplanDecision)
+                parsed = cand_parsed
+                break
+            except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+                last_err = exc
+                if attempt == 0:
+                    messages = [
+                        *messages,
+                        LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
+                        LLMMessage(
+                            role="user",
+                            content=f"Invalid ReplanDecision JSON ({exc}). Return ONLY valid JSON.",
+                        ),
+                    ]
+        if parsed is None:
+            raise ValueError(f"Replanner failed to emit valid ReplanDecision: {last_err}")
+
+        if parsed.action != "tool_call":
             return parsed, total_usage
-        except (ValidationError, json.JSONDecodeError, ValueError) as exc:
-            last_err = exc
-            if attempt == 0:
-                messages = [
-                    *messages,
-                    LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
-                    LLMMessage(
-                        role="user",
-                        content=f"Invalid ReplanDecision JSON ({exc}). Return ONLY valid JSON.",
+
+        if step >= eff_steps:
+            final_msgs = [
+                *messages,
+                LLMMessage(
+                    role="user",
+                    content=(
+                        "Replanner spot-check tool budget exhausted. Emit a terminal ReplanDecision "
+                        "with action='propose', 'spawn_wave', 'steer', or 'stop' (do NOT use action='tool_call')."
                     ),
-                ]
+                ),
+            ]
+            resp_final = planner_llm.complete(
+                final_msgs,
+                system=system_prompt,
+                response_model=ReplanDecision,
+                temperature=0.0,
+            )
+            total_usage = total_usage.add(_usage_from_llm(resp_final))
+            try:
+                final_parsed = _parse_model_response(
+                    resp_final,
+                    ReplanDecision,
+                    plain_text_fallback=lambda txt: ReplanDecision(action="propose", candidate=txt),
+                )
+                assert isinstance(final_parsed, ReplanDecision)
+                if final_parsed.action != "tool_call":
+                    return final_parsed, total_usage
+            except (ValidationError, json.JSONDecodeError, ValueError):
+                pass
+            return ReplanDecision(action="stop", summary="Replanner tool budget exhausted."), total_usage
+
+        tc = parsed.tool_call
+        if tc is None or tc.name not in tool_map:
+            missing_name = tc.name if tc is not None else "<missing>"
+            tool_res = ToolResult(
+                ok=False,
+                error=f"Unknown tool {missing_name!r}; available: {sorted(tool_map.keys())}",
+            )
+        else:
+            try:
+                tool_res = tool_map[tc.name].execute(tc.args, tool_ctx)
+            except Exception as exc:  # noqa: BLE001
+                tool_res = ToolResult(
+                    ok=False,
+                    error=f"Tool {tc.name!r} raised {type(exc).__name__}: {exc}",
+                )
+
+        replan_tool_trace.append(
+            {
+                "step": step + 1,
+                "tool": tc.name if tc is not None else None,
+                "args": tc.args if tc is not None else {},
+                "ok": tool_res.ok,
+                "output": _clip(json.dumps(tool_res.output, ensure_ascii=False, default=str), dep_out_max)
+                if tool_res.output is not None
+                else None,
+                "error": _clip(tool_res.error, 300) if tool_res.error else None,
+                "artifacts": [a.ref_id for a in tool_res.artifacts],
+            }
+        )
+
     raise ValueError(f"Replanner failed to emit valid ReplanDecision: {last_err}")

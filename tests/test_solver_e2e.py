@@ -508,3 +508,414 @@ def test_e2e_adversarial_malformed_llm_and_tool_errors_recover_cleanly(tmp_path:
     assert (run_dir / "result.json").exists()
     assert (run_dir / "graph.json").exists()
     assert (run_dir / "solver_events.jsonl").exists()
+
+
+def test_e2e_replan_propose_loops_on_failed_verify_and_passes_grounded_tool_evidence(
+    tmp_path: Path,
+) -> None:
+    """Regression test for Milestone 3.2 live-discovered L2 bugs:
+    1. Worker tool_evidence + grounded_by_tools provenance reach Replanner.
+    2. Failed replan action='propose' loops into wave+1 with verifier diagnostics (instead of exiting at wave 1).
+    3. Replanner can execute bounded action='tool_call' spot-checks directly.
+    """
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "slots.txt").write_text("SLOT_3=HNF4A\nSLOT_14=FOXA2\n", encoding="utf-8")
+    (data_dir / "override.txt").write_text("BONUS=5\n", encoding="utf-8")
+    run_dir = tmp_path / "run_m32_fixes"
+
+    replan_calls = 0
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        nonlocal replan_calls
+        prompt = msgs[-1]["content"]
+        if idx == 0:
+            return {
+                "summary": "Spawn worker and hallucinating sibling",
+                "tasks": [
+                    {"id": "t_real", "title": "Scan slots", "instructions": "Read slots.txt"},
+                    {"id": "t_fake", "title": "Fake note", "instructions": "Write ungrounded note"},
+                ],
+            }
+        replan_calls += 1
+        if replan_calls == 1:
+            # Grounded tool output from t_real must be visible in DepOutcomes/NoteHits,
+            # while t_fake's note is marked grounded_by_tools=false.
+            assert "SLOT_3=HNF4A" in prompt
+            assert '"grounded_by_tools": false' in prompt
+            # First replan proposal intentionally misses BONUS=5 so verify fails at wave 1
+            return {"action": "propose", "summary": "First synthesis attempt", "candidate": "HNF4A_0"}
+        if replan_calls == 2:
+            # Wave 2 must receive verifier diagnostics from failed wave-1 proposal!
+            assert "missing_bonus_5" in prompt
+            return {
+                "action": "tool_call",
+                "summary": "Spot-check override.txt",
+                "tool_call": {"name": "read_file", "args": {"path": "override.txt"}},
+            }
+        assert "BONUS=5" in prompt
+        return {"action": "propose", "summary": "Verified synthesis", "candidate": "HNF4A_5"}
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        prompt = msgs[-1]["content"]
+        if '"task_id": "t_fake"' in prompt:
+            return {
+                "action": "note_only",
+                "summary": "Guessed fake slot",
+                "note": {"title": "Fake", "summary": "Use SLOT_99=FAKE", "tags": ["slot"]},
+            }
+        if "ToolTrace" not in prompt:
+            return {
+                "action": "tool_call",
+                "tool_call": {"name": "read_file", "args": {"path": "slots.txt"}},
+            }
+        return {
+            "action": "note_only",
+            "summary": "Scanned slots file",
+            "note": {"title": "Slots", "summary": "Found HNF4A slot", "tags": ["slot"]},
+        }
+
+    verifier = CallableVerifier(
+        lambda cand, _ctx: VerificationResult(
+            passed=(cand == "HNF4A_5"),
+            score=1.0 if cand == "HNF4A_5" else 0.25,
+            diagnostics="ok" if cand == "HNF4A_5" else "missing_bonus_5",
+        )
+    )
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        tools=[ReadFileTool([data_dir]), ListDirTool([data_dir])],
+        config=SolverConfig(max_concurrent=1, max_replans=3),
+    ).solve(ProblemSpec(goal="Synthesize slot + bonus"), verifier, run_dir=run_dir)
+
+    assert res.status == "verified"
+    assert res.solution == "HNF4A_5"
+    assert res.stats.replans == 2
+    assert res.stats.verifications_run == 2
+
+
+def test_event_driven_escalation_prunes_and_steers_pending_siblings(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_irq_steer"
+    worker_seen: list[str] = []
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = sys_p
+        if idx == 0:
+            return {
+                "summary": "Spawn t1 probe plus two pending dependent siblings t2 and t3",
+                "tasks": [
+                    {"id": "t1", "title": "Probe hypothesis A", "instructions": "Test hypothesis A"},
+                    {
+                        "id": "t2",
+                        "title": "Hypothesis A follow-up",
+                        "instructions": "Extend dead hypothesis A",
+                        "depends_on": ["t1"],
+                    },
+                    {
+                        "id": "t3",
+                        "title": "Adaptive follow-up",
+                        "instructions": "Use directed pivot",
+                        "depends_on": ["t1"],
+                    },
+                ],
+            }
+        prompt = msgs[-1]["content"]
+        assert "Trigger" in prompt and "escalation" in prompt
+        assert "TaskInbox" in prompt and "DEAD_END_ALPHA" in prompt
+        assert "PendingSiblings" in prompt and '"t2"' in prompt and '"t3"' in prompt
+        return {
+            "action": "steer",
+            "summary": "Pruned t2 based on t1 dead-end escalation; steered t3 onto BETA.",
+            "prune_task_ids": ["t2"],
+            "directives": [
+                {"target_task_id": "t3", "instruction_delta": "Pivot away from ALPHA; propose SOLUTION_BETA."}
+            ],
+        }
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (sys_p, idx)
+        prompt = msgs[-1]["content"]
+        if '"task_id": "t1"' in prompt:
+            worker_seen.append("t1")
+            return {
+                "action": "escalate",
+                "summary": "Hypothesis ALPHA is invalid",
+                "message": {
+                    "to": "replanner",
+                    "kind": "dead_end",
+                    "summary": "DEAD_END_ALPHA confirmed; cancel t2 and redirect t3.",
+                    "suggested_prune_ids": ["t2"],
+                },
+            }
+        if '"task_id": "t2"' in prompt:
+            worker_seen.append("t2")
+            return {"action": "fail", "error": "t2 should have been pruned by interrupt replan!"}
+        if '"task_id": "t3"' in prompt:
+            worker_seen.append("t3")
+            assert "ReplannerDirectives" in prompt
+            assert "SOLUTION_BETA" in prompt
+            return {"action": "propose", "summary": "Followed directive", "candidate": "SOLUTION_BETA"}
+        return {"action": "fail", "error": f"Unexpected worker task: {prompt[:160]}"}
+
+    verifier = CallableVerifier(
+        lambda cand, _ctx: VerificationResult(passed=(cand == "SOLUTION_BETA"), score=1.0 if cand == "SOLUTION_BETA" else 0.0)
+    )
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        config=SolverConfig(max_concurrent=1, max_replans=3, event_driven_replan=True),
+    ).solve(ProblemSpec(goal="Event-driven escalation & steering"), verifier, run_dir=run_dir)
+
+    assert res.status == "verified"
+    assert res.solution == "SOLUTION_BETA"
+    assert worker_seen == ["t1", "t3"]
+    assert res.stats.tasks_pruned >= 1
+    assert res.stats.replans == 1
+
+
+def test_contrastive_best_and_failing_runs_and_duplicate_bounce(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_contrastive"
+    verify_calls: list[str] = []
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = sys_p
+        if idx == 0:
+            return {
+                "summary": "Wave 1 initial candidate",
+                "tasks": [{"id": "w1", "title": "Wave 1 worker", "instructions": "Propose candidate"}],
+            }
+        prompt = msgs[-1]["content"]
+        if idx == 1:
+            assert "FailingRuns" in prompt and "BAD_V1" in prompt
+            return {
+                "summary": "Wave 2 worker after contrasting Wave 1 failure",
+                "action": "spawn_wave",
+                "tasks": [{"id": "w2", "title": "Wave 2 worker", "instructions": "Try something new"}],
+            }
+        # Wave 3 replan sees BOTH BestRuns (SCORE=0.6) and FailingRuns (BAD_V1 score=0.1, NEAR_V2 score=0.6)
+        assert "BestRuns" in prompt and "FailingRuns" in prompt
+        assert "BAD_V1" in prompt and "NEAR_V2" in prompt
+        return {"action": "propose", "summary": "Synthesize winner", "candidate": "GOLD_V3"}
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (sys_p, idx)
+        prompt = msgs[-1]["content"]
+        if '"task_id": "w1"' in prompt:
+            return {"action": "propose", "summary": "Try V1", "candidate": "BAD_V1"}
+        if '"task_id": "w2"' in prompt:
+            # First try accidentally repeats BAD_V1 -> duplicate bounce must prevent calling verifier again!
+            if "Correction" not in prompt:
+                return {"action": "propose", "summary": "Repeat V1", "candidate": "BAD_V1"}
+            assert "Duplicate candidate" in prompt and "BAD_V1" in prompt
+            return {"action": "propose", "summary": "Pivoted to NEAR_V2", "candidate": "NEAR_V2"}
+        return {"action": "fail", "error": "Unexpected task"}
+
+    def verify_fn(cand: Any, _ctx: VerifyContext) -> VerificationResult:
+        verify_calls.append(str(cand))
+        if cand == "GOLD_V3":
+            return VerificationResult(passed=True, score=1.0, diagnostics="exact_match")
+        if cand == "NEAR_V2":
+            return VerificationResult(passed=False, score=0.6, diagnostics="close_missing_tail")
+        return VerificationResult(passed=False, score=0.1, diagnostics="wrong_prefix")
+
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        config=SolverConfig(max_concurrent=1, max_replans=4),
+    ).solve(ProblemSpec(goal="Contrastive optimization"), CallableVerifier(verify_fn), run_dir=run_dir)
+
+    assert res.status == "verified"
+    assert res.solution == "GOLD_V3"
+    # BAD_V1 was verified only ONCE even though w2 proposed it before duplicate bounce!
+    assert verify_calls == ["BAD_V1", "NEAR_V2", "GOLD_V3"]
+    assert res.stats.verifications_run == 3
+
+
+def test_configurable_unbounded_and_per_role_prompt_budgets(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_budgets"
+    notes = JsonlNoteIndex(run_dir / "notes.jsonl")
+    long_note_body = "EVIDENCE_MARKER " + ("X " * 1600) + " TAIL_TOKEN"
+    notes.put(
+        Note(
+            note_id="long_1",
+            title="Long grounded evidence",
+            summary=long_note_body,
+            tags=["evidence"],
+        )
+    )
+
+    seen_planner_lens: list[int] = []
+    seen_worker_prompts: list[str] = []
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = sys_p
+        seen_planner_lens.append(len(msgs[-1]["content"]))
+        if idx == 0:
+            return {
+                "summary": "Run worker",
+                "tasks": [{"id": "w1", "title": "Read evidence", "instructions": "Find EVIDENCE_MARKER"}],
+            }
+        return {"action": "stop", "summary": "Done"}
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (sys_p, idx)
+        prompt = msgs[-1]["content"]
+        seen_worker_prompts.append(prompt)
+        # With worker_max_prompt_chars=None, the long note is NOT artificially clipped below 280 chars
+        assert "TAIL_TOKEN" in prompt
+        return {"action": "propose", "candidate": "OK"}
+
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        note_index=notes,
+        config=SolverConfig(
+            max_concurrent=1,
+            planner_max_prompt_chars=1800,
+            worker_max_prompt_chars=None,
+        ),
+    ).solve(ProblemSpec(goal="Find EVIDENCE_MARKER"), CallableVerifier(lambda c, _ctx: VerificationResult(passed=(c == "OK"))), run_dir=run_dir)
+
+    assert res.status == "verified"
+    assert len(seen_worker_prompts[0]) > 3000
+    assert all(n <= 1800 for n in seen_planner_lens)
+
+
+def test_concurrent_verify_failures_coalesce_to_single_interrupt(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_irq_coalesce"
+    replan_triggers: list[str] = []
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = msgs
+        _ = sys_p
+        if idx == 0:
+            return {
+                "summary": "Parallel wave with two failing probes and a pending dependent sibling",
+                "tasks": [
+                    {"id": "p1", "title": "Probe 1", "instructions": "Try C1"},
+                    {"id": "p2", "title": "Probe 2", "instructions": "Try C2"},
+                    {"id": "p3", "title": "Combined probe", "instructions": "Follow-up", "depends_on": ["p1", "p2"]},
+                ],
+            }
+        replan_triggers.append(f"call_{idx}")
+        return {"action": "propose", "summary": "Coalesced synthesis", "candidate": "WIN"}
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (sys_p, idx)
+        prompt = msgs[-1]["content"]
+        if '"task_id": "p1"' in prompt:
+            return {"action": "propose", "candidate": "FAIL_1"}
+        if '"task_id": "p2"' in prompt:
+            return {"action": "propose", "candidate": "FAIL_2"}
+        return {"action": "propose", "candidate": "FAIL_3"}
+
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        config=SolverConfig(max_concurrent=3, max_replans=4, event_driven_replan=True),
+    ).solve(
+        ProblemSpec(goal="Coalesce concurrent IRQs"),
+        CallableVerifier(lambda c, _ctx: VerificationResult(passed=(c == "WIN"), score=1.0 if c == "WIN" else 0.1)),
+        run_dir=run_dir,
+    )
+
+    assert res.status == "verified"
+    assert res.solution == "WIN"
+    # Even though p1 and p2 both failed verify in the same max_concurrent=3 wave, IRQ coalesced to 1 replan
+    assert len(replan_triggers) == 1
+
+
+def test_interrupt_spawn_wave_pruning_wave1_siblings_completes_full_subtree(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_irq_subtree"
+    events_seen: list[str] = []
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (msgs, sys_p)
+        if idx == 0:
+            return {
+                "summary": "Wave 1 with t1 and gated sibling t2",
+                "tasks": [
+                    {"id": "t1", "title": "Initial probe", "instructions": "Try INITIAL_BAD"},
+                    {"id": "t2", "title": "Gated sibling", "instructions": "Run DEAD_SIB", "depends_on": ["t1"]},
+                ],
+            }
+        # Interrupt replan prunes t2 AND spawns Wave 2 [w2_1] whose winner must complete BEFORE root finishes!
+        return {
+            "action": "spawn_wave",
+            "summary": "Pruned t2 and spawned replacement Wave 2",
+            "prune_task_ids": ["t2"],
+            "tasks": [{"id": "w2_1", "title": "Replacement probe", "instructions": "Propose SUBTREE_WIN"}],
+        }
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (sys_p, idx)
+        prompt = msgs[-1]["content"]
+        if '"task_id": "t1"' in prompt:
+            events_seen.append("t1")
+            return {"action": "propose", "candidate": "INITIAL_BAD"}
+        if '"task_id": "t2"' in prompt:
+            events_seen.append("t2")
+            return {"action": "fail", "error": "t2 must be pruned"}
+        events_seen.append("w2_1")
+        return {"action": "propose", "candidate": "SUBTREE_WIN"}
+
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        config=SolverConfig(max_concurrent=2, max_replans=4, event_driven_replan=True),
+    ).solve(
+        ProblemSpec(goal="Interrupt spawns subtree safely"),
+        CallableVerifier(lambda c, _ctx: VerificationResult(passed=(c == "SUBTREE_WIN"), score=1.0 if c == "SUBTREE_WIN" else 0.1)),
+        run_dir=run_dir,
+    )
+
+    assert res.status == "verified"
+    assert res.solution == "SUBTREE_WIN"
+    assert events_seen == ["t1", "w2_1"]
+    assert res.stats.tasks_pruned >= 1
+
+
+def test_replan_sanitizes_active_ancestor_depends_on_without_cycle(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run_sanitize_deps"
+
+    def planner_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (msgs, sys_p)
+        if idx == 0:
+            return {
+                "summary": "Wave 1 probe",
+                "tasks": [{"id": "t1", "title": "Probe 1", "instructions": "Try V1"}],
+            }
+        # Deliberately reference active ancestor 'plan_1' + 'replan_1' and unknown 'phantom_dep'
+        return {
+            "action": "spawn_wave",
+            "summary": "Wave 2 with bad ancestor depends_on",
+            "tasks": [
+                {
+                    "id": "w2_win",
+                    "title": "Valid work",
+                    "instructions": "Propose SAFE_WIN",
+                    "depends_on": ["plan_1", "replan_1", "phantom_dep"],
+                }
+            ],
+        }
+
+    def worker_fn(msgs: list[dict[str, str]], sys_p: str | None, idx: int) -> dict[str, Any]:
+        _ = (sys_p, idx)
+        if '"task_id": "t1"' in msgs[-1]["content"]:
+            return {"action": "propose", "candidate": "V1"}
+        return {"action": "propose", "candidate": "SAFE_WIN"}
+
+    res = Solver(
+        planner_llm=_RecordingMockLLM(planner_fn),
+        worker_llm=_RecordingMockLLM(worker_fn),
+        config=SolverConfig(max_concurrent=2, max_replans=3),
+    ).solve(
+        ProblemSpec(goal="Sanitize ancestor depends_on"),
+        CallableVerifier(lambda c, _ctx: VerificationResult(passed=(c == "SAFE_WIN"), score=1.0 if c == "SAFE_WIN" else 0.1)),
+        run_dir=run_dir,
+    )
+
+    assert res.status == "verified"
+    assert res.solution == "SAFE_WIN"
+

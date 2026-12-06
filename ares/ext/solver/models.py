@@ -111,6 +111,14 @@ class SolverConfig(BaseModel):
     max_replans: int = 10
     replan_interval_tasks: int | None = None
     validate_before_run: bool = True
+    max_prompt_chars: int | None = None
+    planner_max_prompt_chars: int | None = None
+    worker_max_prompt_chars: int | None = None
+    worker_max_tool_steps: int = 8
+    replan_max_tool_steps: int = 3
+    event_driven_replan: bool = True
+    best_runs_k: int = 4
+    failing_runs_k: int = 5
 
 
 class CancelToken:
