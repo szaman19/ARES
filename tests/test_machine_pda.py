@@ -367,6 +367,13 @@ def test_budget_limits_enforced(tmp_path: Path) -> None:
     )
     assert wall_res.status == "budget_exceeded"
 
+    assert RunBudget().max_wall_clock_s is None
+    unbounded_wall_res = slow_machine.run(
+        TaskSpec(id="root_unbounded", state="slow"),
+        budget=RunBudget(max_wall_clock_s=None),
+    )
+    assert unbounded_wall_res.status == "done"
+
 
 def test_auto_spill_and_read_slice_in_downstream_task(tmp_path: Path) -> None:
     machine = StateMachine()

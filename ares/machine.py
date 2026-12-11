@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Literal, TypeVar
 
-from ares.store import ArtifactStore, CheckpointStore
+from ares.store import ArtifactStore, CheckpointStore, ProcStore, TaskProcHandle
 from ares.types import (
     AddDep,
     AddTask,
@@ -88,6 +88,7 @@ class TaskContext:
         run_id: str | None = None,
         emit_fn: Callable[[EventType, str | None, dict[str, Any] | None], Event] | None = None,
         graph: GraphView | None = None,
+        proc: TaskProcHandle | None = None,
     ) -> None:
         self.store = store
         self.resume_data = resume_data
@@ -95,8 +96,14 @@ class TaskContext:
         self.run_id = run_id
         self._emit_fn = emit_fn
         self._graph = graph if graph is not None else GraphView()
+        self._proc = proc if proc is not None else ProcStore(None).handle(task_id or "detached")
         self._usage = Usage()
         self._usage_lock = Lock()
+
+    @property
+    def proc(self) -> TaskProcHandle:
+        """Task-scoped process frame handle backed by core ProcStore."""
+        return self._proc
 
     @property
     def graph(self) -> GraphView:
@@ -172,6 +179,7 @@ class _RunSession:
         tasks: dict[str, Task],
         store: ArtifactStore,
         checkpoint: CheckpointStore | None,
+        proc_store: ProcStore | None = None,
         budget: RunBudget,
         max_concurrent: int,
         on_event: Callable[[Event], None] | None,
@@ -185,6 +193,7 @@ class _RunSession:
         self.tasks = tasks
         self.store = store
         self.checkpoint = checkpoint
+        self.proc_store = proc_store if proc_store is not None else ProcStore(None)
         self.budget = budget
         self.max_concurrent = max(1, max_concurrent)
         self.on_event = on_event
@@ -248,6 +257,7 @@ class _RunSession:
         return ancestors
 
     def _validate_no_cycles(self, candidate_tasks: dict[str, Task]) -> None:
+        terminal = ("done", "failed", "cancelled")
         state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=visited
 
         def dfs(node_id: str) -> None:
@@ -256,8 +266,11 @@ class _RunSession:
                 raise ValueError(f"Cycle detected in task dependencies involving {node_id!r}")
             if mark == 2:
                 return
-            state[node_id] = 1
             node = candidate_tasks[node_id]
+            if node.status in terminal:
+                state[node_id] = 2
+                return
+            state[node_id] = 1
             for dep_id in node.depends_on:
                 dfs(dep_id)
             if node.continuation_id is not None:
@@ -266,9 +279,32 @@ class _RunSession:
                 dfs(child_id)
             state[node_id] = 2
 
-        for tid in candidate_tasks:
-            if state.get(tid, 0) == 0:
+        for tid, task in candidate_tasks.items():
+            if task.status not in terminal and state.get(tid, 0) == 0:
                 dfs(tid)
+
+    def _record_proc_meta(self, task: Task, *, event: str) -> None:
+        self.proc_store.record_meta(
+            task.id,
+            state=task.state,
+            status=task.status,
+            parent_id=task.parent_id,
+            depth=task.depth,
+            depends_on=task.depends_on,
+            attempt=task.attempts,
+            input_preview=task.input,
+            metadata=task.metadata,
+            event=event,
+        )
+
+    def _record_proc_outcome(self, task: Task, *, error: str | None = None) -> None:
+        self.proc_store.record_outcome(
+            task.id,
+            status=task.status,
+            attempt=task.attempts,
+            error=error if error is not None else task.error,
+            output_preview=task.output,
+        )
 
     def enqueue_batch(
         self,
@@ -364,12 +400,14 @@ class _RunSession:
         self.tasks.update(new_tasks)
         children = [new_tasks[cid] for cid in assigned_ids]
         for task in children:
+            self._record_proc_meta(task, event="enqueued")
             self.emit(
                 "task_enqueued",
                 task_id=task.id,
                 payload={"state": task.state, "depth": task.depth, "parent_id": parent_id},
             )
         if then_task is not None:
+            self._record_proc_meta(then_task, event="enqueued")
             self.emit(
                 "task_enqueued",
                 task_id=then_task.id,
@@ -423,6 +461,14 @@ class _RunSession:
             if t.status in ("pending", "waiting", "suspended", "running"):
                 t.status = "cancelled"
                 t.suspend_reason = None
+                self._record_proc_meta(t, event="cancelled")
+                self._record_proc_outcome(t, error=reason)
+                self.proc_store.append_log(
+                    t.id,
+                    "task_cancelled",
+                    {"reason": reason},
+                    attempt=t.attempts,
+                )
                 self.emit(
                     "task_cancelled",
                     task_id=t.id,
@@ -454,6 +500,14 @@ class _RunSession:
                     task.error = (
                         f"Dependency {failed_dep.id} {failed_dep.status}: {failed_dep.error or ''}"
                     ).strip()
+                    self._record_proc_meta(task, event="failed")
+                    self._record_proc_outcome(task)
+                    self.proc_store.append_log(
+                        task.id,
+                        "task_failed",
+                        {"failed_dependency": failed_dep.id, "error": task.error},
+                        attempt=task.attempts,
+                    )
                     self.emit(
                         "task_failed",
                         task_id=task.id,
@@ -486,6 +540,8 @@ class _RunSession:
                             task.spilled_artifact_id = winner.spilled_artifact_id
                             task.wait_for = []
                             task.status = "done"
+                            self._record_proc_meta(task, event="done")
+                            self._record_proc_outcome(task)
                             self.emit(
                                 "task_done",
                                 task_id=task.id,
@@ -505,6 +561,8 @@ class _RunSession:
                         task.status = "failed"
                         task.error = err
                         task.wait_for = []
+                        self._record_proc_meta(task, event="failed")
+                        self._record_proc_outcome(task)
                         self.emit(
                             "task_failed",
                             task_id=task.id,
@@ -522,6 +580,8 @@ class _RunSession:
                         task.output = cont.output
                         task.spilled_artifact_id = cont.spilled_artifact_id
                         task.status = "done"
+                        self._record_proc_meta(task, event="done")
+                        self._record_proc_outcome(task)
                         self.emit(
                             "task_done",
                             task_id=task.id,
@@ -531,6 +591,8 @@ class _RunSession:
                     elif cont.status == "failed":
                         task.status = "failed"
                         task.error = cont.error
+                        self._record_proc_meta(task, event="failed")
+                        self._record_proc_outcome(task)
                         self.emit(
                             "task_failed",
                             task_id=task.id,
@@ -539,6 +601,8 @@ class _RunSession:
                         changed = True
                     elif cont.status == "cancelled":
                         task.status = "cancelled"
+                        self._record_proc_meta(task, event="cancelled")
+                        self._record_proc_outcome(task, error=f"continuation_cancelled:{cont.id}")
                         self.emit(
                             "task_cancelled",
                             task_id=task.id,
@@ -566,6 +630,8 @@ class _RunSession:
                             if ref is not None:
                                 task.spilled_artifact_id = ref.ref_id
                             task.status = "done"
+                            self._record_proc_meta(task, event="done")
+                            self._record_proc_outcome(task)
                             self.emit(
                                 "task_done",
                                 task_id=task.id,
@@ -581,6 +647,8 @@ class _RunSession:
                                 first_bad.error
                                 or f"Child task {first_bad.id} {'failed' if first_bad.status == 'failed' else 'cancelled'}"
                             )
+                            self._record_proc_meta(task, event="failed")
+                            self._record_proc_outcome(task)
                             self.emit(
                                 "task_failed",
                                 task_id=task.id,
@@ -597,6 +665,8 @@ class _RunSession:
                             if ref is not None:
                                 task.spilled_artifact_id = ref.ref_id
                             task.status = "done"
+                            self._record_proc_meta(task, event="done")
+                            self._record_proc_outcome(task)
                             self.emit(
                                 "task_done",
                                 task_id=task.id,
@@ -643,6 +713,14 @@ class _RunSession:
                         task.output = source.output
                         task.spilled_artifact_id = source.spilled_artifact_id
                         task.status = "done"
+                        self._record_proc_meta(task, event="deduped")
+                        self._record_proc_outcome(task)
+                        self.proc_store.append_log(
+                            task.id,
+                            "task_deduped",
+                            {"dedup_key": key, "source_task_id": source.id},
+                            attempt=task.attempts,
+                        )
                         self.emit(
                             "task_deduped",
                             task_id=task.id,
@@ -699,6 +777,7 @@ class _RunSession:
             run_id=self.run_id,
             emit_fn=self.emit,
             graph=graph,
+            proc=self.proc_store.handle(task_snapshot.id, attempt=task_snapshot.attempts),
         )
         try:
             result = cfg.fn(task_snapshot, deps, ctx)
@@ -855,9 +934,12 @@ class _RunSession:
                     if parent is None:
                         raise _GraphEditError(f"AddTask parent {parent_id!r} does not exist")
                     depth = parent.depth + 1
-                    if depth > self.budget.max_depth:
+                    if self.budget.max_depth is not None and depth > self.budget.max_depth:
                         raise _GraphEditBudgetError(f"max_depth={self.budget.max_depth} exceeded")
-                    if len(candidate_tasks) + 1 > self.budget.max_tasks:
+                    if (
+                        self.budget.max_tasks is not None
+                        and len(candidate_tasks) + 1 > self.budget.max_tasks
+                    ):
                         raise _GraphEditBudgetError(f"max_tasks={self.budget.max_tasks} exceeded")
 
                     spec = edit.spec
@@ -994,6 +1076,20 @@ class _RunSession:
         self.tasks.update(candidate_tasks)
         self.task_seq = candidate_task_seq
         for ev_type, ev_tid, ev_payload in staged_events:
+            if ev_tid is not None and ev_tid in self.tasks:
+                t_obj = self.tasks[ev_tid]
+                if ev_type in ("task_enqueued", "task_updated", "dep_added", "dep_removed"):
+                    self._record_proc_meta(t_obj, event=ev_type)
+                elif ev_type == "task_cancelled":
+                    reason = str(ev_payload.get("reason") or "cancelled")
+                    self._record_proc_meta(t_obj, event="cancelled")
+                    self._record_proc_outcome(t_obj, error=reason)
+                    self.proc_store.append_log(
+                        t_obj.id,
+                        "task_cancelled",
+                        ev_payload,
+                        attempt=t_obj.attempts,
+                    )
             self.emit(ev_type, task_id=ev_tid, payload=ev_payload)
         return "ok", None
 
@@ -1036,6 +1132,8 @@ class _RunSession:
                         seen_ref_ids.add(art_ref.ref_id)
             task.error = None
             task.status = "done"
+            self._record_proc_meta(task, event="done")
+            self._record_proc_outcome(task)
             done_payload: dict[str, Any] = {
                 "spilled": ref.ref_id if ref is not None else None,
             }
@@ -1053,6 +1151,13 @@ class _RunSession:
             task.suspend_reason = transition.reason
             task.resume_key = transition.resume_key
             task.complete_on_resume = transition.complete_on_resume
+            self._record_proc_meta(task, event="suspended")
+            self.proc_store.append_log(
+                task.id,
+                "task_suspended",
+                {"reason": transition.reason, "resume_key": transition.resume_key},
+                attempt=task.attempts,
+            )
             self.emit(
                 "task_suspended",
                 task_id=task.id,
@@ -1066,6 +1171,17 @@ class _RunSession:
             task.error = transition.error
             if transition.retryable and task.attempts <= max_retries:
                 task.status = "pending"
+                self._record_proc_meta(task, event="retried")
+                self.proc_store.append_log(
+                    task.id,
+                    "task_retried",
+                    {
+                        "attempt": task.attempts,
+                        "max_retries": max_retries,
+                        "error": transition.error,
+                    },
+                    attempt=task.attempts,
+                )
                 self.emit(
                     "task_retried",
                     task_id=task.id,
@@ -1077,6 +1193,14 @@ class _RunSession:
                 )
             else:
                 task.status = "failed"
+                self._record_proc_meta(task, event="failed")
+                self._record_proc_outcome(task)
+                self.proc_store.append_log(
+                    task.id,
+                    "task_failed",
+                    {"error": transition.error, "attempts": task.attempts},
+                    attempt=task.attempts,
+                )
                 self.emit(
                     "task_failed",
                     task_id=task.id,
@@ -1092,15 +1216,21 @@ class _RunSession:
         if not children_specs and then_spec is None:
             task.output = None
             task.status = "done"
+            self._record_proc_meta(task, event="done")
+            self._record_proc_outcome(task)
             self.emit("task_done", task_id=task.id, payload={"empty_spawn": True})
             return
 
         new_count = len(children_specs) + (1 if then_spec is not None else 0)
-        if children_specs and task.depth + 1 > self.budget.max_depth:
+        if (
+            children_specs
+            and self.budget.max_depth is not None
+            and task.depth + 1 > self.budget.max_depth
+        ):
             task.status = "pending"
             self.budget_exceeded = True
             return
-        if len(self.tasks) + new_count > self.budget.max_tasks:
+        if self.budget.max_tasks is not None and len(self.tasks) + new_count > self.budget.max_tasks:
             task.status = "pending"
             self.budget_exceeded = True
             return
@@ -1116,6 +1246,17 @@ class _RunSession:
         child_ids = [c.id for c in children]
         task.status = "waiting"
         task.join_mode = eff_join_mode
+        self._record_proc_meta(task, event="spawned")
+        self.proc_store.append_log(
+            task.id,
+            "task_spawned",
+            {
+                "children": child_ids,
+                "then": then_task.id if then_task is not None else None,
+                "join": eff_join_mode,
+            },
+            attempt=task.attempts,
+        )
         if eff_join_mode == "any":
             task.wait_for = child_ids
             if then_task is not None:
@@ -1145,6 +1286,8 @@ class _RunSession:
             )
 
     def _wall_clock_exceeded(self) -> bool:
+        if self.budget.max_wall_clock_s is None:
+            return False
         return (time.monotonic() - self._start_monotonic) > self.budget.max_wall_clock_s
 
     def _total_usage(self) -> Usage:
@@ -1183,6 +1326,13 @@ class _RunSession:
                 for task in wave:
                     task.status = "running"
                     task.attempts += 1
+                    self._record_proc_meta(task, event="started")
+                    self.proc_store.append_log(
+                        task.id,
+                        "task_started",
+                        {"state": task.state, "attempt": task.attempts},
+                        attempt=task.attempts,
+                    )
                     self.emit(
                         "task_started",
                         task_id=task.id,
@@ -1223,6 +1373,8 @@ class _RunSession:
                     if task.status == "cancelled" or self._has_cancelled_ancestor(task):
                         if task.status != "cancelled":
                             task.status = "cancelled"
+                            self._record_proc_meta(task, event="cancelled")
+                            self._record_proc_outcome(task, error="ancestor_cancelled")
                             self.emit(
                                 "task_cancelled",
                                 task_id=task.id,
@@ -1353,8 +1505,10 @@ class StateMachine:
             if checkpoint.events_path.exists():
                 checkpoint.events_path.write_text("", encoding="utf-8")
             store = ArtifactStore(run_path / "artifacts")
+            proc_store = ProcStore(run_path / "proc", reset=True)
         else:
             store = ArtifactStore(None)
+            proc_store = ProcStore(None)
 
         session = _RunSession(
             machine=self,
@@ -1363,13 +1517,16 @@ class StateMachine:
             tasks={},
             store=store,
             checkpoint=checkpoint,
+            proc_store=proc_store,
             budget=resolved_budget,
             max_concurrent=max_concurrent,
             on_event=on_event,
             run_dir=resolved_run_dir,
         )
 
-        if resolved_budget.max_tasks < 1 or resolved_budget.max_depth < 0:
+        if (resolved_budget.max_tasks is not None and resolved_budget.max_tasks < 1) or (
+            resolved_budget.max_depth is not None and resolved_budget.max_depth < 0
+        ):
             root_tasks, _ = session.enqueue_batch([root], parent_id=None, depth=0)
             session.root_task_id = root_tasks[0].id
             session.budget_exceeded = True
@@ -1411,6 +1568,7 @@ class StateMachine:
             raise FileNotFoundError(f"No checkpoint state found in {run_path}")
 
         store = ArtifactStore(run_path / "artifacts")
+        proc_store = ProcStore(run_path / "proc", reset=False)
         tasks = {
             tid: Task.model_validate(tdata)
             for tid, tdata in snapshot.get("tasks", {}).items()
@@ -1431,6 +1589,7 @@ class StateMachine:
             tasks=tasks,
             store=store,
             checkpoint=checkpoint,
+            proc_store=proc_store,
             budget=resolved_budget,
             max_concurrent=max_concurrent,
             on_event=on_event,
@@ -1443,6 +1602,13 @@ class StateMachine:
         for task in session.tasks.values():
             if task.status == "running":
                 task.status = "pending"
+                session._record_proc_meta(task, event="crash_requeued")
+                session.proc_store.append_log(
+                    task.id,
+                    "task_requeued",
+                    {"reason": "crash_recovery"},
+                    attempt=task.attempts,
+                )
 
         # Apply external resume_inputs to suspended tasks.
         if resume_inputs:
@@ -1471,6 +1637,14 @@ class StateMachine:
                         task.spilled_artifact_id = ref.ref_id
                     task.suspend_reason = None
                     task.status = "done"
+                    session._record_proc_meta(task, event="done")
+                    session._record_proc_outcome(task)
+                    session.proc_store.append_log(
+                        task.id,
+                        "task_resumed_done",
+                        {"resumed": True},
+                        attempt=task.attempts,
+                    )
                     session.emit(
                         "task_done",
                         task_id=task.id,
@@ -1480,6 +1654,13 @@ class StateMachine:
                     task.resume_data = value
                     task.suspend_reason = None
                     task.status = "pending"
+                    session._record_proc_meta(task, event="resumed")
+                    session.proc_store.append_log(
+                        task.id,
+                        "task_resumed",
+                        {"resumed": True},
+                        attempt=task.attempts,
+                    )
 
         session.propagate_pops()
         session.save_checkpoint()

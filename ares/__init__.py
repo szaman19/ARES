@@ -1,7 +1,7 @@
 """ARES v2 Core SDK: Pushdown Automaton + Dependency DAG State Machine."""
 
 from ares.machine import StateMachine, TaskContext
-from ares.store import ArtifactStore, CheckpointStore
+from ares.store import ArtifactStore, CheckpointStore, ProcStore, TaskProcHandle
 from ares.types import (
     AddDep,
     AddTask,
@@ -46,6 +46,7 @@ __all__ = [
     "GraphEdit",
     "GraphView",
     "JoinMode",
+    "ProcStore",
     "PruneBranch",
     "RemoveDep",
     "RunBudget",
@@ -55,6 +56,7 @@ __all__ = [
     "Suspend",
     "Task",
     "TaskContext",
+    "TaskProcHandle",
     "TaskSnapshot",
     "TaskSpec",
     "TaskStatus",

@@ -11,11 +11,11 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from ares.ext.llm.base import LLMClient, LLMMessage, LLMResponse
+from ares.ext.llm.base import ContextLengthExceededError, LLMClient, LLMMessage, LLMResponse
 from ares.ext.memory.base import NoteHit, NoteIndex
 from ares.ext.solver.models import ProblemSpec, VerificationResult
 from ares.ext.tools.base import Tool, ToolContext, ToolResult
-from ares.store import ArtifactStore
+from ares.store import ArtifactStore, TaskProcHandle
 from ares.types import DepOutcome, GraphView, TaskSpec, Usage
 
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -63,8 +63,26 @@ class RunOutcomeEntry(BaseModel):
     worker_summary: str | None = None
 
 
+def _unwrap_json_candidate(candidate: Any) -> Any:
+    """Parse stringified JSON object/array candidates into native Python structures."""
+    if not isinstance(candidate, str):
+        return candidate
+    stripped = candidate.strip()
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        try:
+            decoded = json.loads(stripped)
+        except json.JSONDecodeError:
+            return candidate
+        if isinstance(decoded, (dict, list)):
+            return decoded
+    return candidate
+
+
 def canonical_candidate_key(candidate: Any) -> str:
     """Compute a deterministic canonical key for candidate deduplication across waves."""
+    candidate = _unwrap_json_candidate(candidate)
     if isinstance(candidate, str):
         normalized = candidate.strip()
     else:
@@ -168,6 +186,34 @@ class WorkerAction(BaseModel):
         if not isinstance(data, dict):
             return data
         copied = dict(data)
+        if "candidate" in copied and copied["candidate"] is not None:
+            copied["candidate"] = _unwrap_json_candidate(copied["candidate"])
+        if copied.get("action") is None:
+            if copied.get("tool_call") is not None:
+                copied["action"] = "tool_call"
+            elif copied.get("tool_name") or (
+                copied.get("name") and ("args" in copied or "tool_args" in copied or "arguments" in copied)
+            ):
+                tname = copied.get("tool_name") or copied.get("name")
+                targs = copied.get("tool_args") if "tool_args" in copied else (copied.get("args") or copied.get("arguments") or {})
+                copied["action"] = "tool_call"
+                copied["tool_call"] = {"name": str(tname), "args": dict(targs) if isinstance(targs, dict) else {}}
+            elif copied.get("candidate") is not None:
+                copied["action"] = "propose"
+            elif copied.get("subtask") is not None:
+                copied["action"] = "enqueue_subtask"
+            elif copied.get("message") is not None:
+                copied["action"] = "escalate"
+            elif copied.get("input_request") is not None or "request_id" in copied or "prompt" in copied:
+                copied["action"] = "ask_user"
+            elif copied.get("error") is not None:
+                copied["action"] = "fail"
+            elif copied.get("remove_dep_id") is not None:
+                copied["action"] = "drop_dep"
+            elif copied.get("note") is not None:
+                copied["action"] = "note_only"
+            elif not copied or any(k not in cls.model_fields for k in copied):
+                raise ValueError("Missing required 'action' field on WorkerAction with unrecognized keys.")
         if copied.get("action") == "ask_user" and copied.get("input_request") is None:
             if "request_id" in copied or "prompt" in copied:
                 copied["input_request"] = {
@@ -195,6 +241,51 @@ class ReplanDecision(BaseModel):
     note: NoteDraft | None = None
     input_request: InputRequestDraft | None = None
     error: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_candidate_field(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        if "candidate" in copied and copied["candidate"] is not None:
+            copied["candidate"] = _unwrap_json_candidate(copied["candidate"])
+        if copied.get("action") is None:
+            if "instructions" in copied and not copied.get("tasks"):
+                task_payload = {
+                    k: copied[k]
+                    for k in ("id", "title", "instructions", "kind", "depends_on", "input_request")
+                    if k in copied
+                }
+                task_payload.setdefault("id", "task_1")
+                task_payload.setdefault("title", "Task")
+                return {
+                    "action": "spawn_wave",
+                    "summary": str(copied.get("title") or copied.get("summary") or "Spawned task"),
+                    "tasks": [task_payload],
+                }
+            if copied.get("tasks"):
+                copied["action"] = "spawn_wave"
+            elif copied.get("tool_call") is not None:
+                copied["action"] = "tool_call"
+            elif copied.get("name") and ("args" in copied or "arguments" in copied):
+                raw_args = copied.get("args") if "args" in copied else copied.get("arguments")
+                copied["action"] = "tool_call"
+                copied["tool_call"] = {
+                    "name": str(copied["name"]),
+                    "args": dict(raw_args) if isinstance(raw_args, dict) else {},
+                }
+            elif copied.get("candidate") is not None:
+                copied["action"] = "propose"
+            elif copied.get("directives") or copied.get("prune_task_ids"):
+                copied["action"] = "steer"
+            elif copied.get("input_request") is not None:
+                copied["action"] = "ask_user"
+            elif copied.get("error") is not None:
+                copied["action"] = "fail"
+            elif not copied or any(k not in cls.model_fields for k in copied):
+                raise ValueError("Missing required 'action' field on ReplanDecision with unrecognized keys.")
+        return copied
 
 
 def _clip(text: str, max_chars: int | None) -> str:
@@ -566,6 +657,86 @@ def _format_task_messages(messages: Sequence[TaskMessage], *, summary_max_chars:
     ]
 
 
+def _complete_with_context_retry(
+    llm: LLMClient,
+    *,
+    sections: Sequence[tuple[str, Any]],
+    system_prompt: str,
+    response_model: type[Any],
+    base_max_chars: int | None,
+    extra_messages: Sequence[LLMMessage] = (),
+    suffix_text: str = "",
+    temperature: float = 0.0,
+) -> tuple[LLMResponse, str]:
+    """Call ``llm.complete`` and progressively compact prompt sections on ContextLengthExceededError."""
+    ratios = (1.0, 0.60, 0.38, 0.22)
+    last_exc: ContextLengthExceededError | None = None
+    last_prompt_len = 0
+
+    for attempt_idx, ratio in enumerate(ratios):
+        if attempt_idx == 0:
+            body_budget = _prompt_budget_for_body(base_max_chars, system_prompt)
+            if body_budget is not None and suffix_text:
+                body_budget = max(200, body_budget - len(suffix_text) - 2)
+        else:
+            ref_len = max(2000, last_prompt_len)
+            body_budget = max(1200, int(ref_len * ratio))
+            if base_max_chars is not None:
+                body_budget = min(body_budget, max(1200, int((_prompt_budget_for_body(base_max_chars, system_prompt) or ref_len) * ratio)))
+
+        prompt_body = build_bounded_prompt(sections, max_chars=body_budget)
+        cur_suffix = suffix_text
+        if attempt_idx > 0 and cur_suffix and len(cur_suffix) > max(400, (body_budget or 2000) // 3):
+            cur_suffix = _clip(cur_suffix, max(400, (body_budget or 2000) // 3))
+        user_content = f"{prompt_body}{cur_suffix}" if cur_suffix else prompt_body
+        last_prompt_len = len(user_content)
+
+        if attempt_idx == 0:
+            cur_extra = list(extra_messages)
+        else:
+            extra_clip = max(400, (body_budget or 1600) // 4)
+            cur_extra = [
+                LLMMessage(role=m.role, content=_clip(m.content, extra_clip))
+                for m in extra_messages
+            ]
+
+        msgs = [LLMMessage(role="user", content=user_content), *cur_extra]
+        try:
+            resp = llm.complete(
+                msgs,
+                system=system_prompt,
+                response_model=response_model,
+                temperature=temperature,
+            )
+            return resp, user_content
+        except ContextLengthExceededError as exc:
+            last_exc = exc
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def _compact_dep_output(
+    output: Any,
+    *,
+    max_chars: int | None,
+    proc_enabled: bool,
+) -> str | None:
+    if output is None:
+        return None
+    val = output
+    if proc_enabled and isinstance(output, dict) and "tool_evidence" in output:
+        val = dict(output)
+        ev = val.get("tool_evidence")
+        ev_len = len(ev) if isinstance(ev, list) else 1
+        val["tool_evidence"] = f"[{ev_len} tool steps in ProcStore; inspect via proc_read/proc_ask]"
+    serialized = json.dumps(val, ensure_ascii=False, default=str)
+    if proc_enabled:
+        cap = 1200 if max_chars is None else min(max_chars, 1200)
+        return _clip(serialized, cap)
+    return serialized if max_chars is None else _clip(serialized, max_chars)
+
+
 def run_plan_step(
     planner_llm: LLMClient,
     spec: ProblemSpec,
@@ -589,17 +760,18 @@ def run_plan_step(
         note_limit = None if max_prompt_chars is None else max(200, max_prompt_chars // 24)
         sections.append(("RelevantNotes", _format_notes_summary(note_hits, field_max_chars=note_limit)))
 
-    user_prompt = build_bounded_prompt(sections, max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt))
-
-    messages = [LLMMessage(role="user", content=user_prompt)]
+    extra_messages: list[LLMMessage] = []
     total_usage = Usage()
     last_err: Exception | None = None
 
     for attempt in range(2):
-        resp = planner_llm.complete(
-            messages,
-            system=system_prompt,
+        resp, _ = _complete_with_context_retry(
+            planner_llm,
+            sections=sections,
+            system_prompt=system_prompt,
             response_model=PlanDecision,
+            base_max_chars=max_prompt_chars,
+            extra_messages=extra_messages,
             temperature=0.0,
         )
         total_usage = total_usage.add(_usage_from_llm(resp))
@@ -614,8 +786,7 @@ def run_plan_step(
         except (ValidationError, json.JSONDecodeError, ValueError) as exc:
             last_err = exc
             if attempt == 0:
-                messages = [
-                    *messages,
+                extra_messages = [
                     LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
                     LLMMessage(
                         role="user",
@@ -623,6 +794,177 @@ def run_plan_step(
                     ),
                 ]
     raise ValueError(f"Planner failed to emit valid PlanDecision: {last_err}")
+
+
+def _safe_proc_file_token(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", name or "tool")
+    cleaned = cleaned.lstrip(".")[:40]
+    return cleaned or "tool"
+
+
+def _record_proc_llm_step(
+    proc: TaskProcHandle | None,
+    *,
+    step_label: Any,
+    resp: LLMResponse,
+    parsed_action: str | None,
+    thought: str | None = None,
+    tool_name: str | None = None,
+    tool_args: dict[str, Any] | None = None,
+) -> None:
+    if proc is None:
+        return
+    raw_text = resp.text or ""
+    file_name: str | None = None
+    file_text: str | None = None
+    inline_text: str | None = raw_text
+    if len(raw_text) > 4000:
+        file_name = f"a{proc.attempt}_step_{_safe_proc_file_token(str(step_label))}_llm.txt"
+        file_text = raw_text
+        inline_text = raw_text[:1000] + "...[see file_ref]"
+    proc.append(
+        "llm_step",
+        {
+            "step": step_label,
+            "raw_text": inline_text,
+            "parsed_action": parsed_action,
+            "thought": _clip(thought, 500) if thought else None,
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+        },
+        file_name=file_name,
+        file_text=file_text,
+    )
+
+
+def _record_proc_tool_result(
+    proc: TaskProcHandle | None,
+    *,
+    step_num: int,
+    tool_name: str | None,
+    tool_args: dict[str, Any],
+    tool_res: ToolResult,
+    cached: bool = False,
+) -> None:
+    if proc is None:
+        return
+    serialized = (
+        json.dumps(tool_res.output, ensure_ascii=False, default=str)
+        if tool_res.output is not None
+        else None
+    )
+    file_name: str | None = None
+    file_text: str | None = None
+    inline_output: Any = tool_res.output
+    preview: str | None = None
+    if serialized is not None and len(serialized) > 1500:
+        safe_tool = _safe_proc_file_token(tool_name or "tool")
+        file_name = f"a{proc.attempt}_step_{step_num:02d}_{safe_tool}.json"
+        file_text = serialized
+        inline_output = None
+        preview = _clip(serialized, 500)
+    proc.append(
+        "tool_result",
+        {
+            "step": step_num,
+            "tool": tool_name,
+            "args": tool_args,
+            "ok": tool_res.ok,
+            "cached": cached,
+            "output": inline_output,
+            "preview": preview,
+            "error": _clip(tool_res.error, 400) if tool_res.error else None,
+            "artifacts": [a.ref_id for a in tool_res.artifacts],
+        },
+        file_name=file_name,
+        file_text=file_text,
+    )
+
+
+def _build_frontier_graph_context(
+    graph_view: GraphView,
+    *,
+    proc_mode: str = "guided",
+    active_limit: int = 16,
+    wave_spine_limit: int = 6,
+) -> dict[str, Any]:
+    """Build an O(1) newest-first ActiveFrontier + compact WaveSpine summary."""
+    all_tasks = graph_view.tasks()
+    non_terminal_statuses = {"pending", "running", "waiting", "suspended"}
+
+    non_terminal = [
+        s for s in reversed(all_tasks) if s.status in non_terminal_statuses
+    ]
+    newest_terminal = [
+        s for s in reversed(all_tasks) if s.status not in non_terminal_statuses
+    ]
+
+    frontier_nodes: list[Any] = []
+    seen_ids: set[str] = set()
+    for s in non_terminal[:24]:
+        seen_ids.add(s.id)
+        frontier_nodes.append(s)
+    for s in newest_terminal:
+        if len(frontier_nodes) >= active_limit + len(non_terminal[:8]):
+            break
+        if s.id not in seen_ids:
+            seen_ids.add(s.id)
+            frontier_nodes.append(s)
+
+    active_frontier = [
+        {
+            "id": s.id,
+            "state": s.state,
+            "status": s.status,
+            "depends_on": list(s.depends_on),
+            "error": _clip(s.error, 200) if s.error else None,
+        }
+        for s in frontier_nodes
+    ]
+
+    # Build compact WaveSpine buckets over historical tasks (grouped in slices of 8 tasks)
+    bucket_size = 8
+    wave_spine: list[dict[str, Any]] = []
+    if all_tasks:
+        buckets = [
+            all_tasks[i : i + bucket_size]
+            for i in range(0, len(all_tasks), bucket_size)
+        ]
+        for idx_b, chunk in enumerate(buckets[-wave_spine_limit:], start=max(1, len(buckets) - wave_spine_limit + 1)):
+            wave_spine.append(
+                {
+                    "segment": idx_b,
+                    "count": len(chunk),
+                    "done": sum(1 for s in chunk if s.status == "done"),
+                    "failed": sum(1 for s in chunk if s.status == "failed"),
+                    "cancelled": sum(1 for s in chunk if s.status == "cancelled"),
+                    "active": sum(1 for s in chunk if s.status in non_terminal_statuses),
+                    "sample_task_ids": [s.id for s in chunk],
+                }
+            )
+
+    if proc_mode == "fs":
+        hint = (
+            "Full history is recorded in /proc/<task_id>. Use proc_ls(path), proc_grep(pattern), "
+            "proc_read_lines(path), or proc_ask(queries=[...]) to inspect any active or archived task."
+        )
+    elif proc_mode == "guided":
+        hint = (
+            "Full history is recorded in ProcStore. Use proc_search(query), proc_read(task_id, section), "
+            "or parallel proc_ask(queries=[{'task_id': ..., 'question': ...}]) to inspect any archived or active task."
+        )
+    else:
+        hint = ""
+
+    out: dict[str, Any] = {
+        "total_tasks": len(all_tasks),
+        "archived_task_count": max(0, len(all_tasks) - len(active_frontier)),
+        "active_frontier": active_frontier,
+        "wave_spine": wave_spine,
+    }
+    if hint:
+        out["introspection_hint"] = hint
+    return out
 
 
 def run_worker_tool_loop(
@@ -642,6 +984,8 @@ def run_worker_tool_loop(
     run_dir: Path | None = None,
     max_tool_steps: int = 8,
     max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
+    proc: TaskProcHandle | None = None,
+    tool_executor: Callable[[str, dict[str, Any], ToolContext], tuple[ToolResult, bool]] | None = None,
 ) -> tuple[WorkerAction, list[dict[str, Any]], Usage]:
     """Run a bounded single-task worker loop supporting tool calls inside an ARES task frame."""
     tool_map = {t.name: t for t in tools}
@@ -665,6 +1009,42 @@ def run_worker_tool_loop(
     tool_trace: list[dict[str, Any]] = []
     total_usage = Usage()
     repair_hint: str | None = None
+    prompt_saved = False
+    seen_local_calls: dict[str, int] = {}
+
+    def _run_tool(tname: str, targs: dict[str, Any]) -> tuple[ToolResult, bool]:
+        if tname not in tool_map:
+            return (
+                ToolResult(
+                    ok=False,
+                    error=f"Unknown tool {tname!r}; available: {sorted(tool_map.keys())}",
+                ),
+                False,
+            )
+        if tool_executor is not None:
+            return tool_executor(tname, targs, tool_ctx)
+        try:
+            return tool_map[tname].execute(targs, tool_ctx), False
+        except Exception as exc:  # noqa: BLE001
+            return (
+                ToolResult(ok=False, error=f"Tool {tname!r} raised {type(exc).__name__}: {exc}"),
+                False,
+            )
+
+    def _graceful_handoff(reason: str) -> WorkerAction:
+        trace_digest = ", ".join(
+            f"{t.get('tool')}(ok={t.get('ok')})" for t in tool_trace[-6:]
+        )
+        msg = f"{reason} Executed tools: [{trace_digest}]." if trace_digest else reason
+        return WorkerAction(
+            action="escalate",
+            summary=msg[:400],
+            message=TaskMessageDraft(
+                to="replanner",
+                kind="request_steering",
+                summary=msg[:400],
+            ),
+        )
 
     for step in range(max_tool_steps + 1):
         sections: list[tuple[str, Any]] = [
@@ -688,15 +1068,22 @@ def run_worker_tool_loop(
         if repair_hint:
             sections.append(("Correction", repair_hint))
 
-        user_prompt = build_bounded_prompt(
-            sections,
-            max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
-        )
+        if proc is not None and not prompt_saved:
+            initial_prompt = build_bounded_prompt(
+                sections,
+                max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
+            )
+            prompt_fname = f"prompt_a{proc.attempt}.md"
+            proc.write_text(prompt_fname, f"# SYSTEM\n{system_prompt}\n\n# USER\n{initial_prompt}\n")
+            proc.append("prompt_written", {"file": prompt_fname})
+            prompt_saved = True
 
-        resp = worker_llm.complete(
-            [LLMMessage(role="user", content=user_prompt)],
-            system=system_prompt,
+        resp, user_prompt = _complete_with_context_retry(
+            worker_llm,
+            sections=sections,
+            system_prompt=system_prompt,
             response_model=WorkerAction,
+            base_max_chars=max_prompt_chars,
             temperature=0.0,
         )
         total_usage = total_usage.add(_usage_from_llm(resp))
@@ -710,14 +1097,33 @@ def run_worker_tool_loop(
             )
             assert isinstance(parsed, WorkerAction)
         except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+            _record_proc_llm_step(
+                proc,
+                step_label=step + 1,
+                resp=resp,
+                parsed_action="parse_error",
+                thought=str(exc),
+            )
             repair_hint = f"Previous response was invalid JSON/schema ({exc}). Emit valid WorkerAction JSON."
             if step >= max_tool_steps:
+                if tool_trace:
+                    return _graceful_handoff(f"Worker output malformed at final step ({exc})."), tool_trace, total_usage
                 return (
                     WorkerAction(action="fail", error=f"Worker returned invalid output: {exc}"),
                     tool_trace,
                     total_usage,
                 )
             continue
+
+        _record_proc_llm_step(
+            proc,
+            step_label=step + 1,
+            resp=resp,
+            parsed_action=parsed.action,
+            thought=parsed.summary,
+            tool_name=parsed.tool_call.name if parsed.tool_call is not None else None,
+            tool_args=parsed.tool_call.args if parsed.tool_call is not None else None,
+        )
 
         if parsed.action == "propose" and duplicate_candidate_checker is not None:
             dup_reason = duplicate_candidate_checker(parsed.candidate)
@@ -746,33 +1152,85 @@ def run_worker_tool_loop(
             return parsed, tool_trace, total_usage
 
         if step >= max_tool_steps:
-            return (
-                WorkerAction(
-                    action="fail",
-                    error=f"Worker exceeded max_tool_steps={max_tool_steps} without terminal action.",
-                ),
-                tool_trace,
-                total_usage,
+            # Forced terminal final-turn handoff before escalating/preserving gathered evidence
+            handoff_suffix = (
+                "\n\nFINAL TURN (Tool step budget exhausted): You MUST NOT call another tool. "
+                "Emit JSON with action='propose', 'escalate', 'ask_user', 'enqueue_subtask', "
+                "'drop_dep', or 'note_only' synthesizing your concrete evidence."
             )
+            resp_final, _ = _complete_with_context_retry(
+                worker_llm,
+                sections=sections,
+                system_prompt=system_prompt,
+                response_model=WorkerAction,
+                base_max_chars=max_prompt_chars,
+                suffix_text=handoff_suffix,
+                temperature=0.0,
+            )
+            total_usage = total_usage.add(_usage_from_llm(resp_final))
+            try:
+                final_parsed = _parse_model_response(
+                    resp_final,
+                    WorkerAction,
+                    plain_text_fallback=lambda txt: WorkerAction(action="propose", candidate=txt),
+                )
+                assert isinstance(final_parsed, WorkerAction)
+                _record_proc_llm_step(
+                    proc,
+                    step_label="final_handoff",
+                    resp=resp_final,
+                    parsed_action=final_parsed.action,
+                    thought=final_parsed.summary,
+                )
+                if final_parsed.action == "propose" and duplicate_candidate_checker is not None:
+                    dup_reason = duplicate_candidate_checker(final_parsed.candidate)
+                    if dup_reason is not None:
+                        return (
+                            WorkerAction(
+                                action="escalate",
+                                summary=dup_reason,
+                                message=TaskMessageDraft(to="replanner", kind="dead_end", summary=dup_reason),
+                            ),
+                            tool_trace,
+                            total_usage,
+                        )
+                if final_parsed.action != "tool_call":
+                    return final_parsed, tool_trace, total_usage
+            except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+                _record_proc_llm_step(
+                    proc,
+                    step_label="final_handoff",
+                    resp=resp_final,
+                    parsed_action="parse_error",
+                    thought=str(exc),
+                )
+            return _graceful_handoff(
+                f"Worker reached max_tool_steps={max_tool_steps} without terminal action."
+            ), tool_trace, total_usage
 
         tc = parsed.tool_call
-        if tc is None or tc.name not in tool_map:
-            missing_name = tc.name if tc is not None else "<missing>"
-            tool_res = ToolResult(
-                ok=False,
-                error=f"Unknown tool {missing_name!r}; available: {sorted(tool_map.keys())}",
-            )
-        else:
-            try:
-                tool_res = tool_map[tc.name].execute(tc.args, tool_ctx)
-            except Exception as exc:  # noqa: BLE001
-                tool_res = ToolResult(ok=False, error=f"Tool {tc.name!r} raised {type(exc).__name__}: {exc}")
+        tname = tc.name if tc is not None else "<missing>"
+        targs = dict(tc.args) if tc is not None else {}
+        call_sig = f"{tname}:{json.dumps(targs, sort_keys=True, ensure_ascii=False, default=str)}"
+        prev_repeat_step = seen_local_calls.get(call_sig)
+        if prev_repeat_step is None:
+            seen_local_calls[call_sig] = step + 1
+        tool_res, from_cache = _run_tool(tname, targs)
+        _record_proc_tool_result(
+            proc,
+            step_num=step + 1,
+            tool_name=tname,
+            tool_args=targs,
+            tool_res=tool_res,
+            cached=from_cache,
+        )
 
         trace_entry = {
             "step": step + 1,
             "tool": tc.name if tc is not None else None,
-            "args": tc.args if tc is not None else {},
+            "args": targs,
             "ok": tool_res.ok,
+            "cached": from_cache,
             "output": (
                 json.dumps(tool_res.output, ensure_ascii=False, default=str)
                 if trace_out_max is None
@@ -783,13 +1241,15 @@ def run_worker_tool_loop(
             "error": _clip(tool_res.error, 400) if tool_res.error else None,
             "artifacts": [a.ref_id for a in tool_res.artifacts],
         }
+        if prev_repeat_step is not None:
+            trace_entry["repeat_warning"] = f"Duplicate of step {prev_repeat_step}"
+            repair_hint = (
+                f"You ALREADY called {tname} with identical arguments in step {prev_repeat_step} and received the same result. "
+                "Do NOT call it again; use different arguments/tools, propose a candidate, or emit action='escalate'."
+            )
         tool_trace.append(trace_entry)
 
-    return (
-        WorkerAction(action="fail", error="Worker tool loop terminated unexpectedly."),
-        tool_trace,
-        total_usage,
-    )
+    return _graceful_handoff("Worker tool loop terminated after reaching step limit."), tool_trace, total_usage
 
 
 def run_replan_step(
@@ -812,17 +1272,43 @@ def run_replan_step(
     task_id: str = "replan",
     max_tool_steps: int = 3,
     max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
+    duplicate_candidate_checker: Callable[[Any], str | None] | None = None,
+    proc: TaskProcHandle | None = None,
+    tool_executor: Callable[[str, dict[str, Any], ToolContext], tuple[ToolResult, bool]] | None = None,
+    tested_candidate_keys: Sequence[str] = (),
+    proc_interface: str = "guided",
 ) -> tuple[ReplanDecision, Usage]:
-    """Run an event-driven contrastive Replanner loop over BestRuns, FailingRuns, TaskInbox, and GraphView."""
+    """Run an event-driven contrastive Replanner loop over FrontierGraph, ProcStore tools, BestRuns, FailingRuns, and TaskInbox."""
     tool_map = {t.name: t for t in tools}
     active_store = store if store is not None else ArtifactStore()
     tool_ctx = ToolContext(store=active_store, task_id=task_id, run_dir=run_dir)
 
+    has_proc_tools = proc_interface != "off" and any(t.name.startswith("proc_") for t in tools)
+    proc_hint = ""
+    verify_stop_hint = ""
+    if proc_interface == "guided" and has_proc_tools:
+        proc_hint = (
+            "Use proc_search/proc_read/proc_ask via action='tool_call' to inspect earlier or active tasks' raw reasoning and tool outputs when diagnosing failures or synthesizing follow-ups. "
+        )
+    elif proc_interface == "fs" and has_proc_tools:
+        proc_hint = (
+            "Use proc_ls/proc_grep/proc_read_lines/proc_ask via action='tool_call' to inspect /proc/<task_id> records across all waves before deciding. "
+        )
+    if has_proc_tools:
+        verify_stop_hint = (
+            "Never emit action='stop' based solely on an unverified worker claim that the problem is infeasible or impossible "
+            "while problem budget remains; first inspect that worker's raw tool calls/outputs with proc_ask or proc_read "
+            "(or proc_grep) to verify whether the worker misread tool results. "
+        )
+
     system_prompt = (
         "You are the ARES Replanner (event-driven coordinator). Contrast BestRuns vs FailingRuns across all waves, "
         "read TaskInbox escalations from workers/children, and inspect shared notes (prefer grounded_by_tools=true). "
-        "Never re-propose or re-test candidates already listed in FailingRuns/BestRuns. "
-        "You may: (1) use action='tool_call' to spot-check directly; "
+        f"{proc_hint}"
+        f"{verify_stop_hint}"
+        "Never re-propose or re-test candidates already listed in FailingRuns/BestRuns/TestedCandidates. "
+        "If FailingRuns/DepOutcomes indicate an exhausted or unrecoverable problem resource budget, emit action='stop' immediately. "
+        "You may: (1) use action='tool_call' to spot-check or introspect tasks directly; "
         "(2) use action='steer' with prune_task_ids=[...] and/or directives=[{\"target_task_id\": ..., \"instruction_delta\": ...}] "
         "to prune dead siblings and steer PendingSiblings mid-wave; "
         "(3) use action='spawn_wave' with tasks=[...] (plus optional prune_task_ids/directives); "
@@ -833,35 +1319,46 @@ def run_replan_step(
     dep_out_max = None if max_prompt_chars is None else max(400, min(1400, max_prompt_chars // 10))
     diag_max = None if max_prompt_chars is None else max(200, min(500, max_prompt_chars // 20))
 
-    graph_summary = [
-        {
-            "id": s.id,
-            "state": s.state,
-            "status": s.status,
-            "depends_on": list(s.depends_on),
-            "error": _clip(s.error, 200) if s.error else None,
-        }
-        for s in graph_view.tasks()[:28]
-    ]
+    frontier_graph = _build_frontier_graph_context(graph_view, proc_mode=proc_interface)
+    proc_enabled = proc_interface != "off"
     outcomes_summary = {
         k: {
             "status": v.status,
-            "output": (
-                json.dumps(v.output, ensure_ascii=False, default=str)
-                if dep_out_max is None
-                else _clip(json.dumps(v.output, ensure_ascii=False, default=str), dep_out_max)
-            )
-            if v.output is not None
-            else None,
+            "output": _compact_dep_output(
+                v.output,
+                max_chars=dep_out_max,
+                proc_enabled=proc_enabled,
+            ),
             "error": _clip(v.error, 240) if v.error else None,
         }
         for k, v in list(dep_outcomes.items())[:16]
     }
+    tested_keys_list = sorted(set(tested_candidate_keys))
 
     replan_tool_trace: list[dict[str, Any]] = []
     total_usage = Usage()
     last_err: Exception | None = None
     eff_steps = max(0, max_tool_steps) if tools else 0
+    prompt_saved = False
+
+    def _run_replan_tool(tname: str, targs: dict[str, Any]) -> tuple[ToolResult, bool]:
+        if tname not in tool_map:
+            return (
+                ToolResult(
+                    ok=False,
+                    error=f"Unknown tool {tname!r}; available: {sorted(tool_map.keys())}",
+                ),
+                False,
+            )
+        if tool_executor is not None and not tname.startswith("proc_"):
+            return tool_executor(tname, targs, tool_ctx)
+        try:
+            return tool_map[tname].execute(targs, tool_ctx), False
+        except Exception as exc:  # noqa: BLE001
+            return (
+                ToolResult(ok=False, error=f"Tool {tname!r} raised {type(exc).__name__}: {exc}"),
+                False,
+            )
 
     for step in range(eff_steps + 1):
         sections: list[tuple[str, Any]] = [
@@ -884,13 +1381,24 @@ def run_replan_step(
             )
         if failing_runs:
             sections.append(("FailingRuns", _format_outcome_entries(failing_runs, diag_max_chars=diag_max)))
+        if tested_keys_list:
+            sections.append(
+                (
+                    "TestedCandidates",
+                    {
+                        "total": len(tested_keys_list),
+                        "keys": tested_keys_list[:60],
+                        "truncated": len(tested_keys_list) > 60,
+                    },
+                )
+            )
         if inbox_messages:
             sections.append(("TaskInbox", _format_task_messages(inbox_messages, summary_max_chars=diag_max)))
         if pending_tasks:
             sections.append(("PendingSiblings", list(pending_tasks)[:16]))
         if outcomes_summary:
             sections.append(("DepOutcomes", outcomes_summary))
-        sections.append(("GraphSummary", graph_summary))
+        sections.append(("FrontierGraph", frontier_graph))
         if note_hits:
             sections.append(("NoteHits", _format_notes_summary(note_hits, field_max_chars=note_field_max)))
         if guidance:
@@ -898,20 +1406,28 @@ def run_replan_step(
         if tools:
             sections.append(("AvailableTools", _format_tools_summary(tools)))
         if replan_tool_trace:
-            sections.append(("ReplannerToolTrace", replan_tool_trace[-3:]))
+            sections.append(("ReplannerToolTrace", replan_tool_trace[-4:]))
 
-        user_prompt = build_bounded_prompt(
-            sections,
-            max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
-        )
-        messages = [LLMMessage(role="user", content=user_prompt)]
+        if proc is not None and not prompt_saved:
+            initial_prompt = build_bounded_prompt(
+                sections,
+                max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
+            )
+            pfname = f"prompt_a{proc.attempt}.md"
+            proc.write_text(pfname, f"# SYSTEM\n{system_prompt}\n\n# USER\n{initial_prompt}\n")
+            proc.append("prompt_written", {"file": pfname})
+            prompt_saved = True
 
+        extra_messages: list[LLMMessage] = []
         parsed: ReplanDecision | None = None
         for attempt in range(2):
-            resp = planner_llm.complete(
-                messages,
-                system=system_prompt,
+            resp, _ = _complete_with_context_retry(
+                planner_llm,
+                sections=sections,
+                system_prompt=system_prompt,
                 response_model=ReplanDecision,
+                base_max_chars=max_prompt_chars,
+                extra_messages=extra_messages,
                 temperature=0.0,
             )
             total_usage = total_usage.add(_usage_from_llm(resp))
@@ -922,13 +1438,45 @@ def run_replan_step(
                     plain_text_fallback=lambda txt: ReplanDecision(action="propose", candidate=txt),
                 )
                 assert isinstance(cand_parsed, ReplanDecision)
+                _record_proc_llm_step(
+                    proc,
+                    step_label=f"{step + 1}.{attempt + 1}",
+                    resp=resp,
+                    parsed_action=cand_parsed.action,
+                    thought=cand_parsed.summary,
+                    tool_name=cand_parsed.tool_call.name if cand_parsed.tool_call is not None else None,
+                    tool_args=cand_parsed.tool_call.args if cand_parsed.tool_call is not None else None,
+                )
+                if cand_parsed.action == "propose" and duplicate_candidate_checker is not None:
+                    dup_reason = duplicate_candidate_checker(cand_parsed.candidate)
+                    if dup_reason is not None:
+                        if attempt == 0:
+                            extra_messages = [
+                                LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
+                                LLMMessage(
+                                    role="user",
+                                    content=(
+                                        f"{dup_reason} Do NOT re-propose an already-tested candidate; "
+                                        "choose action='spawn_wave' with an UNTESTED approach, action='tool_call', or action='stop'."
+                                    ),
+                                ),
+                            ]
+                            continue
+                        parsed = ReplanDecision(action="stop", summary=dup_reason)
+                        break
                 parsed = cand_parsed
                 break
             except (ValidationError, json.JSONDecodeError, ValueError) as exc:
                 last_err = exc
+                _record_proc_llm_step(
+                    proc,
+                    step_label=f"{step + 1}.{attempt + 1}",
+                    resp=resp,
+                    parsed_action="parse_error",
+                    thought=str(exc),
+                )
                 if attempt == 0:
-                    messages = [
-                        *messages,
+                    extra_messages = [
                         LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
                         LLMMessage(
                             role="user",
@@ -942,20 +1490,22 @@ def run_replan_step(
             return parsed, total_usage
 
         if step >= eff_steps:
-            final_msgs = [
-                *messages,
-                LLMMessage(
-                    role="user",
-                    content=(
-                        "Replanner spot-check tool budget exhausted. Emit a terminal ReplanDecision "
-                        "with action='propose', 'spawn_wave', 'steer', or 'stop' (do NOT use action='tool_call')."
-                    ),
-                ),
-            ]
-            resp_final = planner_llm.complete(
-                final_msgs,
-                system=system_prompt,
+            resp_final, _ = _complete_with_context_retry(
+                planner_llm,
+                sections=sections,
+                system_prompt=system_prompt,
                 response_model=ReplanDecision,
+                base_max_chars=max_prompt_chars,
+                extra_messages=[
+                    *extra_messages,
+                    LLMMessage(
+                        role="user",
+                        content=(
+                            "Replanner spot-check tool budget exhausted. Emit a terminal ReplanDecision "
+                            "with action='propose', 'spawn_wave', 'steer', or 'stop' (do NOT use action='tool_call')."
+                        ),
+                    ),
+                ],
                 temperature=0.0,
             )
             total_usage = total_usage.add(_usage_from_llm(resp_final))
@@ -966,6 +1516,17 @@ def run_replan_step(
                     plain_text_fallback=lambda txt: ReplanDecision(action="propose", candidate=txt),
                 )
                 assert isinstance(final_parsed, ReplanDecision)
+                _record_proc_llm_step(
+                    proc,
+                    step_label="final",
+                    resp=resp_final,
+                    parsed_action=final_parsed.action,
+                    thought=final_parsed.summary,
+                )
+                if final_parsed.action == "propose" and duplicate_candidate_checker is not None:
+                    dup_reason = duplicate_candidate_checker(final_parsed.candidate)
+                    if dup_reason is not None:
+                        return ReplanDecision(action="stop", summary=dup_reason), total_usage
                 if final_parsed.action != "tool_call":
                     return final_parsed, total_usage
             except (ValidationError, json.JSONDecodeError, ValueError):
@@ -973,27 +1534,25 @@ def run_replan_step(
             return ReplanDecision(action="stop", summary="Replanner tool budget exhausted."), total_usage
 
         tc = parsed.tool_call
-        if tc is None or tc.name not in tool_map:
-            missing_name = tc.name if tc is not None else "<missing>"
-            tool_res = ToolResult(
-                ok=False,
-                error=f"Unknown tool {missing_name!r}; available: {sorted(tool_map.keys())}",
-            )
-        else:
-            try:
-                tool_res = tool_map[tc.name].execute(tc.args, tool_ctx)
-            except Exception as exc:  # noqa: BLE001
-                tool_res = ToolResult(
-                    ok=False,
-                    error=f"Tool {tc.name!r} raised {type(exc).__name__}: {exc}",
-                )
+        tname = tc.name if tc is not None else "<missing>"
+        targs = dict(tc.args) if tc is not None else {}
+        tool_res, from_cache = _run_replan_tool(tname, targs)
+        _record_proc_tool_result(
+            proc,
+            step_num=step + 1,
+            tool_name=tname,
+            tool_args=targs,
+            tool_res=tool_res,
+            cached=from_cache,
+        )
 
         replan_tool_trace.append(
             {
                 "step": step + 1,
                 "tool": tc.name if tc is not None else None,
-                "args": tc.args if tc is not None else {},
+                "args": targs,
                 "ok": tool_res.ok,
+                "cached": from_cache,
                 "output": _clip(json.dumps(tool_res.output, ensure_ascii=False, default=str), dep_out_max)
                 if tool_res.output is not None
                 else None,

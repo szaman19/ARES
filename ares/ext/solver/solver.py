@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -31,6 +32,7 @@ from ares.ext.solver.models import (
     ValidationReport,
     VerificationResult,
 )
+from ares.ext.solver.proc_tools import build_proc_tools
 from ares.ext.solver.protocol import (
     DEFAULT_MAX_PROMPT_CHARS,
     NoteDraft,
@@ -50,12 +52,13 @@ from ares.ext.solver.protocol import (
 )
 from ares.ext.solver.validation import validate as validate_spec
 from ares.ext.solver.verifier import CommandVerifier, Verifier, VerifyContext
-from ares.ext.tools.base import Tool
+from ares.ext.tools.base import Tool, ToolContext, ToolResult
 from ares.machine import StateMachine, TaskContext
-from ares.store import ArtifactStore, CheckpointStore, _atomic_write_bytes
+from ares.store import ArtifactStore, CheckpointStore, ProcStore, _atomic_write_bytes
 from ares.types import (
     AddDep,
     AddTask,
+    ArtifactRef,
     DepOutcome,
     Done,
     Fail,
@@ -84,13 +87,13 @@ def _now_iso() -> str:
 def _budget_precheck_reason(budget: RunBudget, cancel_token: CancelToken | None) -> str | None:
     if cancel_token is not None and cancel_token.is_cancelled:
         return cancel_token.reason or "cancelled_by_caller"
-    if budget.max_tasks <= 0:
+    if budget.max_tasks is not None and budget.max_tasks <= 0:
         return f"Budget exhausted: max_tasks={budget.max_tasks}"
     if budget.max_tokens is not None and budget.max_tokens <= 0:
         return f"Budget exhausted: max_tokens={budget.max_tokens}"
     if budget.max_cost_usd is not None and budget.max_cost_usd <= 0:
         return f"Budget exhausted: max_cost_usd={budget.max_cost_usd}"
-    if budget.max_wall_clock_s <= 0:
+    if budget.max_wall_clock_s is not None and budget.max_wall_clock_s <= 0:
         return f"Budget exhausted: max_wall_clock_s={budget.max_wall_clock_s}"
     return None
 
@@ -188,6 +191,87 @@ class _BundleWriter:
         )
 
 
+class _ToolCache:
+    """Thread-safe single-flight memoization cache for opt-in read-only tools (``cacheable=True``)."""
+
+    def __init__(
+        self,
+        store: ArtifactStore,
+        initial_entries: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
+        self._store = store
+        self._lock = threading.Lock()
+        self._entries: dict[str, dict[str, Any]] = dict(initial_entries or {})
+        self._in_flight: dict[str, threading.Event] = {}
+
+    @staticmethod
+    def _make_key(tool_name: str, args: dict[str, Any]) -> str:
+        serialized = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        return f"{tool_name}:{digest}"
+
+    def _serialize(self, res: ToolResult) -> dict[str, Any]:
+        output_val, _ = self._store.maybe_spill(res.output, 16384)
+        return {
+            "output": output_val,
+            "artifacts": [a.model_dump() for a in res.artifacts],
+        }
+
+    def _deserialize(self, entry: dict[str, Any]) -> ToolResult:
+        raw_out = entry.get("output")
+        if ArtifactStore.is_artifact_handle(raw_out):
+            ref_id = ArtifactStore.extract_ref_id(raw_out)
+            if ref_id is not None:
+                try:
+                    raw_out = json.loads(self._store.get_text(ref_id))
+                except Exception:  # noqa: BLE001
+                    try:
+                        raw_out = self._store.get_text(ref_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+        artifacts = [ArtifactRef.model_validate(a) for a in entry.get("artifacts", [])]
+        return ToolResult(ok=True, output=raw_out, artifacts=artifacts)
+
+    def execute_cached(
+        self,
+        tool: Tool,
+        args: dict[str, Any],
+        ctx: ToolContext,
+    ) -> tuple[ToolResult, bool]:
+        key = self._make_key(tool.name, args)
+        while True:
+            wait_ev: threading.Event | None = None
+            with self._lock:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    return self._deserialize(entry), True
+                wait_ev = self._in_flight.get(key)
+                if wait_ev is None:
+                    own_ev = threading.Event()
+                    self._in_flight[key] = own_ev
+                    break
+            wait_ev.wait()
+
+        res: ToolResult | None = None
+        try:
+            res = tool.execute(args, ctx)
+            return res, False
+        except Exception as exc:  # noqa: BLE001
+            err_res = ToolResult(ok=False, error=f"Tool {tool.name!r} raised {type(exc).__name__}: {exc}")
+            res = err_res
+            return err_res, False
+        finally:
+            with self._lock:
+                if res is not None and res.ok:
+                    self._entries[key] = self._serialize(res)
+                self._in_flight.pop(key, None)
+                own_ev.set()
+
+    def export_entries(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._entries.items()}
+
+
 class _SolverRuntime:
     """Mutable per-run L2 coordinator wired into L1 StateMachine handlers."""
 
@@ -220,6 +304,8 @@ class _SolverRuntime:
         run_outcomes: list[RunOutcomeEntry] | None = None,
         replanner_inbox: list[TaskMessage] | None = None,
         task_directives: dict[str, list[str]] | None = None,
+        tested_candidate_keys: Sequence[str] | None = None,
+        tool_cache_entries: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.solver = solver
         self.run_id = run_id
@@ -250,22 +336,130 @@ class _SolverRuntime:
             for e in self.run_outcomes
             if e.candidate_key is not None and e.kind in ("verified_pass", "verified_fail")
         }
+        self.tested_candidate_keys: set[str] = set(tested_candidate_keys or ()) | set(
+            self.verified_outcomes_by_key.keys()
+        )
         self.in_flight_candidate_keys: dict[str, str] = {}
         self.replanner_inbox: list[TaskMessage] = list(replanner_inbox or [])
         self.parent_inboxes: dict[str, list[TaskMessage]] = {}
         self.task_directives: dict[str, list[str]] = {
             k: list(v) for k, v in (task_directives or {}).items()
         }
+        self.tool_cache = _ToolCache(store, initial_entries=tool_cache_entries)
         self._msg_counter: int = len(self.replanner_inbox)
         self._outcome_counter: int = len(self.run_outcomes)
         self._active_interrupt_id: str | None = None
         self._wave_counter: int = max(1, stats.replans + 1)
+        self._start_monotonic: float = time.monotonic()
         self._lock = threading.Lock()
 
     def next_num(self) -> int:
         with self._lock:
             self._node_counter += 1
             return self._node_counter
+
+    def alloc_unique_id(self, prefix: str, ctx: TaskContext | None = None) -> str:
+        existing = set(ctx.graph) if ctx is not None else set()
+        while True:
+            cand = f"{prefix}_{self.next_num()}"
+            if cand not in existing and cand not in self.graph.nodes:
+                return cand
+
+    def resolve_candidate_key(self, candidate: Any) -> str:
+        fn = getattr(self.solver, "candidate_key_fn", None)
+        if fn is not None:
+            try:
+                custom = fn(candidate)
+                if isinstance(custom, str) and custom.strip():
+                    return custom.strip()
+            except Exception:  # noqa: BLE001
+                pass
+        return canonical_candidate_key(candidate)
+
+    def get_tested_candidate_keys(self) -> list[str]:
+        with self._lock:
+            return sorted(self.tested_candidate_keys)
+
+    def execute_tool(
+        self,
+        tool_map: dict[str, Tool],
+        tool_name: str,
+        tool_args: dict[str, Any],
+        tool_ctx: ToolContext,
+    ) -> tuple[ToolResult, bool]:
+        tool = tool_map.get(tool_name)
+        if tool is None:
+            return (
+                ToolResult(
+                    ok=False,
+                    error=f"Unknown tool {tool_name!r}; available: {sorted(tool_map.keys())}",
+                ),
+                False,
+            )
+        if self.solver.config.enable_tool_cache and bool(getattr(tool, "cacheable", False)):
+            return self.tool_cache.execute_cached(tool, tool_args, tool_ctx)
+        try:
+            return tool.execute(tool_args, tool_ctx), False
+        except Exception as exc:  # noqa: BLE001
+            return (
+                ToolResult(ok=False, error=f"Tool {tool_name!r} raised {type(exc).__name__}: {exc}"),
+                False,
+            )
+
+    def save_checkpoint_state(self) -> None:
+        if self.run_path is None:
+            return
+        with self._lock:
+            snap_stats = self.stats.model_copy(deep=True)
+            snap_usage_by_role = {k: v.model_copy(deep=True) for k, v in self.usage_by_role.items()}
+            total_usage = Usage()
+            for role_u in snap_usage_by_role.values():
+                total_usage = total_usage.add(role_u)
+            if self.verified_result is not None and self.verified_result.passed:
+                status: SolveStatus = "verified"
+                solution = self.verified_solution
+                verification = self.verified_result
+                summary = "Verified candidate solution found."
+            else:
+                status = "suspended" if self.pending_inputs else "unverified"
+                solution = None
+                verification = self.best_verification
+                summary = "Execution in progress (checkpointed)."
+            result_snap = SolveResult(
+                run_id=self.run_id,
+                run_dir=str(self.run_path),
+                status=status,
+                solution=solution,
+                verification=verification,
+                best_candidate=self.best_candidate,
+                best_verification=self.best_verification,
+                pending_inputs=list(self.pending_inputs.values()),
+                summary=summary,
+                usage=total_usage,
+                usage_by_role=snap_usage_by_role,
+                stats=snap_stats,
+                wall_clock_ms=round((time.monotonic() - self._start_monotonic) * 1000.0, 2),
+            )
+            graph_copy = self.graph.model_copy(deep=True)
+            solver_meta = self.solver._build_solver_meta(
+                run_id=self.run_id,
+                spec=self.spec,
+                verifier=self.verifier,
+                budget=self.budget,
+                result=result_snap,
+                seq=self.writer.seq,
+                node_counter=self._node_counter,
+                note_counter=self._note_counter,
+                unrolled_notes=list(self._unrolled_notes),
+                run_outcomes=[e.model_dump() for e in self.run_outcomes[-200:]],
+                replanner_inbox=[m.model_dump() for m in self.replanner_inbox[-20:]],
+                task_directives=dict(self.task_directives),
+                tested_candidate_keys=sorted(self.tested_candidate_keys),
+                tool_cache=self.tool_cache.export_entries(),
+                verified_solution=self.verified_solution,
+                verified_result=self.verified_result,
+            )
+        self.writer.persist_bundle(result=result_snap, graph=graph_copy, solver_meta=solver_meta)
 
     def record_outcome(
         self,
@@ -277,7 +471,7 @@ class _SolverRuntime:
         diagnostics: str = "",
         worker_summary: str | None = None,
     ) -> RunOutcomeEntry:
-        ckey = canonical_candidate_key(candidate) if candidate is not None else None
+        ckey = self.resolve_candidate_key(candidate) if candidate is not None else None
         cprev: str | None = None
         if candidate is not None:
             raw_prev = (
@@ -301,24 +495,25 @@ class _SolverRuntime:
             )
             self.run_outcomes.append(entry)
             if ckey is not None and kind in ("verified_pass", "verified_fail"):
+                self.tested_candidate_keys.add(ckey)
                 prev = self.verified_outcomes_by_key.get(ckey)
                 if prev is None or ((score or -1e9) > (prev.score or -1e9)):
                     self.verified_outcomes_by_key[ckey] = entry
             return entry
 
     def claim_in_flight_candidate(self, candidate: Any, task_id: str) -> str:
-        ckey = canonical_candidate_key(candidate)
+        ckey = self.resolve_candidate_key(candidate)
         with self._lock:
             self.in_flight_candidate_keys[ckey] = task_id
         return ckey
 
     def release_in_flight_candidate(self, candidate: Any) -> None:
-        ckey = canonical_candidate_key(candidate)
+        ckey = self.resolve_candidate_key(candidate)
         with self._lock:
             self.in_flight_candidate_keys.pop(ckey, None)
 
     def check_duplicate_candidate(self, candidate: Any, task_id: str) -> str | None:
-        ckey = canonical_candidate_key(candidate)
+        ckey = self.resolve_candidate_key(candidate)
         with self._lock:
             prev = self.verified_outcomes_by_key.get(ckey)
             if prev is not None:
@@ -326,6 +521,8 @@ class _SolverRuntime:
                     f"Duplicate candidate ({prev.candidate_preview}): already verified as "
                     f"{prev.kind} (score={prev.score}, diagnostics={prev.diagnostics[:180]!r})."
                 )
+            if ckey in self.tested_candidate_keys:
+                return f"Duplicate candidate ({ckey}): already verified in an earlier wave."
             holder = self.in_flight_candidate_keys.get(ckey)
             if holder is not None and holder != task_id:
                 return f"Candidate is already being verified in-flight by sibling task {holder!r}."
@@ -423,9 +620,11 @@ class _SolverRuntime:
         """Coalesce mid-wave failure/escalation into an OS-like preempting replan interrupt."""
         if not getattr(self.solver.config, "event_driven_replan", True):
             return []
-        if self.verified_result is not None:
+        if self.verified_result is not None or (
+            self.cancel_token is not None and self.cancel_token.is_cancelled
+        ):
             return []
-        if self.stats.replans >= self.solver.config.max_replans:
+        if self.solver.config.max_replans is not None and self.stats.replans >= self.solver.config.max_replans:
             return []
 
         with self._lock:
@@ -468,7 +667,7 @@ class _SolverRuntime:
             if not pending_siblings:
                 return []
 
-            if len(ctx.graph) + 1 > self.budget.max_tasks:
+            if self.budget.max_tasks is not None and len(ctx.graph) + 1 > self.budget.max_tasks:
                 return []
 
             self._node_counter += 1
@@ -722,6 +921,7 @@ class _SolverRuntime:
             self.update_node(task.id, status="done", summary=plan_summary)
             self.emit("plan_created", task_id=task.id, payload={"summary": plan_summary})
             self.emit("task_completed", task_id=task.id, payload={"kind": "plan"})
+            ctx.proc.append("plan_created", {"summary": plan_summary, "tasks": [cs.id for cs in child_specs]})
 
             for cs in child_specs:
                 kind: LogicalTaskKind = "user_input" if cs.state == "ask_user" else (
@@ -739,6 +939,7 @@ class _SolverRuntime:
                     emit_added=True,
                 )
 
+            self.save_checkpoint_state()
             return Spawn(
                 tasks=child_specs,
                 then=TaskSpec(
@@ -796,10 +997,10 @@ class _SolverRuntime:
 
         @machine.state("execute_task")
         def execute_task_state(task: Task, deps: dict[str, Any], ctx: TaskContext) -> Transition:
-            if (self.cancel_token is not None and self.cancel_token.is_cancelled) or (
-                self.verified_result is not None
-            ):
-                self.update_node(task.id, status="cancelled", summary="Skipped after solution verified")
+            cancelled = self.cancel_token is not None and self.cancel_token.is_cancelled
+            if cancelled or self.verified_result is not None:
+                cancel_summary = "Cancelled" if cancelled else "Skipped after solution verified"
+                self.update_node(task.id, status="cancelled", summary=cancel_summary)
                 return Done(output={"skipped": True})
 
             instructions = str(task.input.get("instructions") or self.spec.goal)
@@ -840,7 +1041,7 @@ class _SolverRuntime:
                     "status": s.status,
                     "depends_on": list(s.depends_on),
                 }
-                for s in ctx.graph.tasks()[:20]
+                for s in list(reversed(ctx.graph.tasks()))[:16]
             ]
 
             directives = self.pop_directives(task.id)
@@ -849,6 +1050,7 @@ class _SolverRuntime:
                 directives.append(inline_directive.strip())
             child_messages = self.pop_parent_messages(task.id)
 
+            worker_tool_map = {t.name: t for t in solver.tools}
             action, tool_trace, call_usage = run_worker_tool_loop(
                 solver.worker_llm,
                 spec=self.spec,
@@ -865,6 +1067,10 @@ class _SolverRuntime:
                 run_dir=self.run_path,
                 max_tool_steps=worker_max_tool_steps,
                 max_prompt_chars=worker_max_prompt_chars,
+                proc=ctx.proc,
+                tool_executor=lambda tname, targs, tctx: self.execute_tool(
+                    worker_tool_map, tname, targs, tctx
+                ),
             )
             ctx.record_usage(
                 prompt_tokens=call_usage.prompt_tokens,
@@ -1222,7 +1428,7 @@ class _SolverRuntime:
             )
             self.emit("task_completed", task_id=task.id, payload={"kind": node_kind})
 
-            verify_id = f"verify_{self.next_num()}"
+            verify_id = self.alloc_unique_id("verify", ctx)
             self.upsert_node(
                 LogicalTaskNode(
                     id=verify_id,
@@ -1317,8 +1523,25 @@ class _SolverRuntime:
             )
             self.emit("task_completed", task_id=task.id, payload={"kind": "verify"})
 
+            verify_proc_payload = {
+                "verify_task_id": task.id,
+                "source_task_id": source_task_id,
+                "passed": vr.passed,
+                "score": vr.score,
+                "diagnostics": str(vr.diagnostics or "")[:1200],
+                "candidate_key": self.resolve_candidate_key(inline_cand),
+            }
+            ctx.proc.append("verification_result", verify_proc_payload)
+            if source_task_id != task.id:
+                ctx.proc.store.append_log(
+                    source_task_id,
+                    "verification_linked",
+                    verify_proc_payload,
+                )
+
             prune_edits: list[GraphEdit] = []
-            if vr.passed:
+            cancelled = self.cancel_token is not None and self.cancel_token.is_cancelled
+            if vr.passed or cancelled:
                 ancestors: set[str] = set()
                 cur: str | None = task.id
                 while cur is not None:
@@ -1326,6 +1549,8 @@ class _SolverRuntime:
                     snap = ctx.graph.get(cur)
                     cur = snap.parent_id if snap is not None else None
 
+                prune_reason = "solution_verified" if vr.passed else "cancelled"
+                prune_summary = "Pruned after verification" if vr.passed else "Pruned after cancellation"
                 for snap in ctx.graph.tasks():
                     if snap.id in ancestors or snap.parent_id is None:
                         continue
@@ -1335,12 +1560,12 @@ class _SolverRuntime:
                         "waiting",
                         "suspended",
                     ):
-                        prune_edits.append(PruneBranch(task_id=snap.id, reason="solution_verified"))
-                        self.update_node(snap.id, status="cancelled", summary="Pruned after verification")
+                        prune_edits.append(PruneBranch(task_id=snap.id, reason=prune_reason))
+                        self.update_node(snap.id, status="cancelled", summary=prune_summary)
                         self.emit(
                             "branch_pruned",
                             task_id=snap.id,
-                            payload={"reason": "solution_verified"},
+                            payload={"reason": prune_reason},
                         )
             else:
                 self.post_message(
@@ -1352,13 +1577,14 @@ class _SolverRuntime:
                         artifact_refs=art_refs,
                     ),
                 )
-                prune_edits.extend(
-                    self.maybe_build_interrupt_edit(
-                        ctx,
-                        trigger="verify_failure",
-                        source_task_id=source_task_id,
+                if getattr(self.solver.config, "irq_on_verify_failure", True):
+                    prune_edits.extend(
+                        self.maybe_build_interrupt_edit(
+                            ctx,
+                            trigger="verify_failure",
+                            source_task_id=source_task_id,
+                        )
                     )
-                )
 
             verify_output: dict[str, Any] = {
                 "verified": vr.passed,
@@ -1371,6 +1597,7 @@ class _SolverRuntime:
                 verify_output["tool_evidence"] = task.input.get("tool_evidence")
             if task.input.get("trace_ref_id"):
                 verify_output["trace_ref_id"] = task.input.get("trace_ref_id")
+            self.save_checkpoint_state()
             return Done(
                 output=verify_output,
                 artifacts=list(vr.artifacts),
@@ -1397,9 +1624,12 @@ class _SolverRuntime:
             if not is_interrupt and not guidance and wave < self._wave_counter:
                 return Done(output={"verified": False, "skipped": True, "superseded_by_wave": self._wave_counter})
 
-            if (self.stats.replans >= solver.config.max_replans and not guidance) or (
-                not is_interrupt and wave > solver.config.max_replans
-            ) or (self.cancel_token is not None and self.cancel_token.is_cancelled):
+            max_replans = solver.config.max_replans
+            if (
+                (max_replans is not None and self.stats.replans >= max_replans and not guidance)
+                or (max_replans is not None and not is_interrupt and wave > max_replans)
+                or (self.cancel_token is not None and self.cancel_token.is_cancelled)
+            ):
                 return Done(output={"verified": False, "stopped": True})
 
             self.upsert_node(
@@ -1448,6 +1678,30 @@ class _SolverRuntime:
                 and s.status in ("pending", "waiting")
             ]
 
+            proc_mode = getattr(solver.config, "proc_interface", "guided")
+            proc_ask_max_queries = int(getattr(solver.config, "proc_ask_max_queries", 4))
+
+            def _record_proc_ask_worker_usage(delta: Usage) -> None:
+                ctx.record_usage(
+                    prompt_tokens=delta.prompt_tokens,
+                    completion_tokens=delta.completion_tokens,
+                    total_tokens=delta.total_tokens,
+                    llm_calls=delta.llm_calls,
+                    cost_usd=delta.cost_usd,
+                )
+                self.add_role_usage("worker", delta)
+
+            proc_tools = build_proc_tools(
+                ctx.proc.store,
+                mode=proc_mode,
+                worker_llm=solver.worker_llm,
+                record_worker_usage=_record_proc_ask_worker_usage,
+                max_queries=proc_ask_max_queries,
+                existing_tool_names=[t.name for t in solver.tools],
+            )
+            replan_tools = [*solver.tools, *proc_tools]
+            replan_tool_map = {t.name: t for t in replan_tools}
+
             decision, call_usage = run_replan_step(
                 solver.planner_llm,
                 spec=self.spec,
@@ -1461,12 +1715,19 @@ class _SolverRuntime:
                 pending_tasks=pending_tasks,
                 trigger=trigger,
                 guidance=str(guidance) if guidance is not None else None,
-                tools=solver.tools,
+                tools=replan_tools,
                 store=ctx.store,
                 run_dir=self.run_path,
                 task_id=task.id,
                 max_tool_steps=replan_max_tool_steps,
                 max_prompt_chars=planner_max_prompt_chars,
+                duplicate_candidate_checker=lambda cand: self.check_duplicate_candidate(cand, task.id),
+                proc=ctx.proc,
+                tool_executor=lambda tname, targs, tctx: self.execute_tool(
+                    replan_tool_map, tname, targs, tctx
+                ),
+                tested_candidate_keys=self.get_tested_candidate_keys(),
+                proc_interface=proc_mode,
             )
             ctx.record_usage(
                 prompt_tokens=call_usage.prompt_tokens,
@@ -1541,18 +1802,123 @@ class _SolverRuntime:
                 ]
 
             if decision.action == "steer" and not decision.tasks:
-                self.update_node(task.id, status="done", summary=decision.summary or "Steered active siblings")
-                self.emit("task_completed", task_id=task.id, payload={"kind": "replan", "steered": True})
-                return Done(
-                    output={
-                        "verified": False,
-                        "steered": True,
-                        "pruned": sorted(pruned_set),
-                        "directives_count": len(directive_edits),
-                        "summary": decision.summary,
-                    },
-                    graph_edits=all_edits,
-                )
+                surviving = [
+                    s
+                    for s in ctx.graph.tasks()
+                    if s.id != task.id
+                    and s.id not in pruned_set
+                    and s.state in ("execute_task", "ask_user", "verify")
+                    and s.status in ("pending", "running", "waiting", "suspended")
+                ]
+                if not surviving:
+                    if (
+                        decision.candidate is not None
+                        and self.check_duplicate_candidate(decision.candidate, task.id) is None
+                    ):
+                        decision.action = "propose"
+                    else:
+                        recovery_id = f"work_recover_{self.next_num()}"
+                        recovery_note = (
+                            f" Continue search cleanly without repeating tested candidates."
+                            if not decision.summary
+                            else f" Steering note: {decision.summary}"
+                        )
+                        decision.action = "spawn_wave"
+                        decision.tasks = [
+                            PlannedTask(
+                                id=recovery_id,
+                                title="Follow-up steered exploration",
+                                instructions=f"{self.spec.goal}\n{recovery_note}",
+                                kind="work",
+                            )
+                        ]
+                else:
+                    surviving_ids = [s.id for s in surviving]
+                    other_pending_replans = [
+                        s
+                        for s in ctx.graph.tasks()
+                        if s.id != task.id
+                        and s.id not in pruned_set
+                        and s.state == "replan"
+                        and s.status == "pending"
+                    ]
+                    # On an interrupt replan, siblings may already depend on task.id, so wire any uncovered
+                    # surviving siblings onto an existing pending wave replan rather than Spawn(then=...) on task.id.
+                    if other_pending_replans:
+                        target_rp = other_pending_replans[-1]
+                        for sid in surviving_ids:
+                            if sid not in target_rp.depends_on and not any(
+                                sid in rp.depends_on for rp in other_pending_replans
+                            ):
+                                all_edits.append(AddDep(task_id=target_rp.id, dep_id=sid))
+                        self.update_node(task.id, status="done", summary=decision.summary or "Steered active siblings")
+                        self.emit("task_completed", task_id=task.id, payload={"kind": "replan", "steered": True})
+                        self.save_checkpoint_state()
+                        return Done(
+                            output={
+                                "verified": False,
+                                "steered": True,
+                                "pruned": sorted(pruned_set),
+                                "directives_count": len(directive_edits),
+                                "summary": decision.summary,
+                            },
+                            graph_edits=all_edits,
+                        )
+                    elif not is_interrupt and not any(task.id in s.depends_on for s in surviving):
+                        safety_replan_id = f"replan_safety_{self.next_num()}"
+                        with self._lock:
+                            self._wave_counter = max(self._wave_counter + 1, wave + 1)
+                            next_wave_num = self._wave_counter
+                        self.update_node(task.id, status="done", summary=decision.summary or "Steered active siblings")
+                        self.emit("task_completed", task_id=task.id, payload={"kind": "replan", "steered": True})
+                        self.save_checkpoint_state()
+                        return Spawn(
+                            tasks=[],
+                            then=TaskSpec(
+                                id=safety_replan_id,
+                                state="replan",
+                                depends_on=surviving_ids,
+                                on_dep_failure="deliver",
+                                input={"wave": next_wave_num, "trigger": "steer_continuation"},
+                                metadata={"kind": "replan", "safety_net": True},
+                            ),
+                            graph_edits=all_edits,
+                        )
+                    else:
+                        # Interrupt without any surviving pending replan continuation: spawn a follow-up wave
+                        # or attach safety_net replan on parent root.
+                        root_parent = "plan_1" if "plan_1" in ctx.graph else None
+                        safety_replan_id = f"replan_safety_{self.next_num()}"
+                        with self._lock:
+                            self._wave_counter = max(self._wave_counter + 1, wave + 1)
+                            next_wave_num = self._wave_counter
+                        all_edits.append(
+                            AddTask(
+                                spec=TaskSpec(
+                                    id=safety_replan_id,
+                                    state="replan",
+                                    depends_on=surviving_ids,
+                                    on_dep_failure="deliver",
+                                    input={"wave": next_wave_num, "trigger": "steer_continuation"},
+                                    metadata={"kind": "replan", "safety_net": True},
+                                ),
+                                parent_id=root_parent,
+                            )
+                        )
+                        self.update_node(task.id, status="done", summary=decision.summary or "Steered active siblings")
+                        self.emit("task_completed", task_id=task.id, payload={"kind": "replan", "steered": True})
+                        self.save_checkpoint_state()
+                        return Done(
+                            output={
+                                "verified": False,
+                                "steered": True,
+                                "pruned": sorted(pruned_set),
+                                "directives_count": len(directive_edits),
+                                "summary": decision.summary,
+                                "safety_replan_id": safety_replan_id,
+                            },
+                            graph_edits=all_edits,
+                        )
 
             if decision.action == "propose":
                 self.claim_in_flight_candidate(decision.candidate, task.id)
@@ -1560,7 +1926,7 @@ class _SolverRuntime:
                     decision.candidate,
                     self.budget.max_inline_bytes,
                 )
-                verify_id = f"verify_{self.next_num()}"
+                verify_id = self.alloc_unique_id("verify", ctx)
                 next_replan_id = f"replan_{self.next_num()}"
                 with self._lock:
                     self._wave_counter = max(self._wave_counter + 1, wave + 1)
@@ -1578,6 +1944,7 @@ class _SolverRuntime:
                 )
                 self.update_node(task.id, status="done", summary=decision.summary or "Proposed candidate")
                 self.emit("task_completed", task_id=task.id, payload={"kind": "replan"})
+                self.save_checkpoint_state()
                 verify_spec = TaskSpec(
                     id=verify_id,
                     state="verify",
@@ -1667,6 +2034,7 @@ class _SolverRuntime:
 
                 self.update_node(task.id, status="done", summary=decision.summary or f"Spawned wave {next_wave_num}")
                 self.emit("task_completed", task_id=task.id, payload={"kind": "replan"})
+                self.save_checkpoint_state()
                 return Spawn(
                     tasks=next_specs,
                     then=TaskSpec(
@@ -1714,6 +2082,7 @@ class _SolverRuntime:
                 )
                 self.update_node(task.id, status="done", summary="Requested user clarification")
                 self.emit("task_completed", task_id=task.id, payload={"kind": "replan"})
+                self.save_checkpoint_state()
                 return Spawn(
                     tasks=[ask_spec],
                     then=TaskSpec(
@@ -1729,10 +2098,12 @@ class _SolverRuntime:
                 err_msg = decision.error or decision.summary or "Replanner reported unrecoverable failure."
                 self.update_node(task.id, status="failed", error=err_msg)
                 self.emit("task_failed", task_id=task.id, payload={"error": err_msg})
+                self.save_checkpoint_state()
                 return Fail(error=err_msg, retryable=False, graph_edits=all_edits)
 
             self.update_node(task.id, status="done", summary=decision.summary or "Stopped replanning.")
             self.emit("task_completed", task_id=task.id, payload={"kind": "replan"})
+            self.save_checkpoint_state()
             return Done(
                 output={"verified": False, "summary": decision.summary},
                 graph_edits=all_edits,
@@ -1752,12 +2123,14 @@ class Solver:
         tools: Sequence[Tool] = (),
         note_index: NoteIndex | None = None,
         config: SolverConfig | None = None,
+        candidate_key_fn: Callable[[Any], str] | None = None,
     ) -> None:
         self.planner_llm = planner_llm
         self.worker_llm = worker_llm if worker_llm is not None else planner_llm
         self.tools = tuple(tools)
         self.note_index = note_index
         self.config = config if config is not None else SolverConfig()
+        self.candidate_key_fn = candidate_key_fn
 
     def validate(self, spec: ProblemSpec, verifier: Verifier) -> ValidationReport:
         """Synchronously validate ``spec``, registered ``tools``, and ``verifier``."""
@@ -1886,14 +2259,61 @@ class Solver:
         graph_path = run_path / "graph.json"
         checkpoint = CheckpointStore(run_path)
         l1_snapshot = checkpoint.load_state()
-        if not meta_path.exists() or not result_path.exists() or not graph_path.exists() or l1_snapshot is None:
+        if not meta_path.exists() or l1_snapshot is None:
             raise FileNotFoundError(f"Missing Solver checkpoint artifacts in {run_path}")
 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        prev_result = SolveResult.model_validate_json(result_path.read_text(encoding="utf-8"))
-        graph = LogicalGraphSnapshot.model_validate_json(graph_path.read_text(encoding="utf-8"))
         spec = ProblemSpec.model_validate(meta["problem"])
         active_budget = budget if budget is not None else RunBudget.model_validate(meta["budget"])
+
+        if graph_path.exists():
+            graph = LogicalGraphSnapshot.model_validate_json(graph_path.read_text(encoding="utf-8"))
+        else:
+            reconstructed_nodes: dict[str, LogicalTaskNode] = {}
+            for tid, td in l1_snapshot.get("tasks", {}).items():
+                tstate = str(td.get("state") or "work")
+                tkind: LogicalTaskKind = (
+                    "plan"
+                    if tstate == "plan"
+                    else ("replan" if tstate == "replan" else ("verify" if tstate == "verify" else ("user_input" if tstate == "ask_user" else "work")))
+                )
+                reconstructed_nodes[tid] = LogicalTaskNode(
+                    id=tid,
+                    title=str((td.get("input") or {}).get("title") or tid),
+                    instructions=str((td.get("input") or {}).get("instructions") or spec.goal),
+                    kind=tkind,
+                    status=td.get("status", "pending"),
+                    depends_on=list(td.get("depends_on") or []),
+                )
+            graph = LogicalGraphSnapshot(
+                run_id=str(meta["run_id"]),
+                updated_at=_now_iso(),
+                nodes=reconstructed_nodes,
+            )
+
+        if result_path.exists():
+            prev_result = SolveResult.model_validate_json(result_path.read_text(encoding="utf-8"))
+        else:
+            raw_stats = meta.get("stats")
+            raw_usage_by_role = meta.get("usage_by_role") or {}
+            parsed_usage_by_role = {k: Usage.model_validate(v) for k, v in raw_usage_by_role.items()}
+            agg_usage = Usage()
+            for ru in parsed_usage_by_role.values():
+                agg_usage = agg_usage.add(ru)
+            prev_result = SolveResult(
+                run_id=str(meta["run_id"]),
+                run_dir=str(run_path),
+                status=meta.get("status", "unverified"),
+                best_candidate=meta.get("best_candidate"),
+                best_verification=(
+                    VerificationResult.model_validate(meta["best_verification"])
+                    if meta.get("best_verification") is not None
+                    else None
+                ),
+                usage=agg_usage,
+                usage_by_role=parsed_usage_by_role,
+                stats=SolveStats.model_validate(raw_stats) if isinstance(raw_stats, dict) else SolveStats(),
+            )
 
         resolved_verifier = verifier
         if resolved_verifier is None:
@@ -1929,6 +2349,19 @@ class Solver:
         usage_by_role = {k: v.model_copy(deep=True) for k, v in prev_result.usage_by_role.items()}
         pending_map = {req.request_id: req for req in prev_result.pending_inputs}
 
+        max_l1_suffix = 0
+        for tid in l1_snapshot.get("tasks", {}):
+            if "_" in tid:
+                tail = tid.rsplit("_", 1)[-1]
+                if tail.isdigit():
+                    max_l1_suffix = max(max_l1_suffix, int(tail))
+        resolved_node_counter = max(
+            int(meta.get("node_counter", 0)),
+            len(graph.nodes),
+            len(l1_snapshot.get("tasks", {})),
+            max_l1_suffix,
+        )
+
         runtime = _SolverRuntime(
             solver=self,
             run_id=prev_result.run_id,
@@ -1945,15 +2378,31 @@ class Solver:
             on_event=on_event,
             on_input_request=on_input_request,
             cancel_token=cancel_token,
-            best_candidate=prev_result.best_candidate,
-            best_verification=prev_result.best_verification,
+            best_candidate=meta.get("best_candidate", prev_result.best_candidate),
+            best_verification=(
+                VerificationResult.model_validate(meta["best_verification"])
+                if meta.get("best_verification") is not None
+                else prev_result.best_verification
+            ),
+            verified_solution=(
+                meta.get("verified_solution")
+                if meta.get("verified_result") is not None
+                else (prev_result.solution if prev_result.status == "verified" else None)
+            ),
+            verified_result=(
+                VerificationResult.model_validate(meta["verified_result"])
+                if meta.get("verified_result") is not None
+                else (prev_result.verification if prev_result.status == "verified" else None)
+            ),
             pending_inputs=pending_map,
-            node_counter=int(meta.get("node_counter", len(graph.nodes))),
+            node_counter=resolved_node_counter,
             note_counter=int(meta.get("note_counter", 0)),
             unrolled_notes=list(meta.get("unrolled_notes", [])),
             run_outcomes=[RunOutcomeEntry.model_validate(x) for x in meta.get("run_outcomes", [])],
             replanner_inbox=[TaskMessage.model_validate(x) for x in meta.get("replanner_inbox", [])],
             task_directives=dict(meta.get("task_directives", {})),
+            tested_candidate_keys=list(meta.get("tested_candidate_keys", [])),
+            tool_cache_entries=dict(meta.get("tool_cache", {})),
         )
 
         provided = dict(resume_inputs or {})
@@ -2014,6 +2463,13 @@ class Solver:
                         node_counter=runtime._node_counter,
                         note_counter=runtime._note_counter,
                         unrolled_notes=runtime._unrolled_notes,
+                        run_outcomes=[e.model_dump() for e in runtime.run_outcomes[-200:]],
+                        replanner_inbox=[m.model_dump() for m in runtime.replanner_inbox[-20:]],
+                        task_directives=runtime.task_directives,
+                        tested_candidate_keys=runtime.get_tested_candidate_keys(),
+                        tool_cache=runtime.tool_cache.export_entries(),
+                        verified_solution=runtime.verified_solution,
+                        verified_result=runtime.verified_result,
                     ),
                 )
                 return suspended
@@ -2025,7 +2481,7 @@ class Solver:
                 for t in l1_tasks.values()
             )
             has_woken_or_ready = bool(l1_resume_inputs) or any(
-                t.get("status") == "pending"
+                t.get("status") in ("pending", "running")
                 and all(
                     l1_tasks.get(d, {}).get("status")
                     in (("done", "failed", "cancelled") if t.get("on_dep_failure") == "deliver" else ("done",))
@@ -2166,9 +2622,13 @@ class Solver:
                 node_counter=runtime._node_counter,
                 note_counter=runtime._note_counter,
                 unrolled_notes=runtime._unrolled_notes,
-                run_outcomes=[e.model_dump() for e in runtime.run_outcomes[-40:]],
+                run_outcomes=[e.model_dump() for e in runtime.run_outcomes[-200:]],
                 replanner_inbox=[m.model_dump() for m in runtime.replanner_inbox[-20:]],
                 task_directives=runtime.task_directives,
+                tested_candidate_keys=runtime.get_tested_candidate_keys(),
+                tool_cache=runtime.tool_cache.export_entries(),
+                verified_solution=runtime.verified_solution,
+                verified_result=runtime.verified_result,
             ),
         )
         return result
@@ -2188,6 +2648,10 @@ class Solver:
         run_outcomes: list[dict[str, Any]] | None = None,
         replanner_inbox: list[dict[str, Any]] | None = None,
         task_directives: dict[str, list[str]] | None = None,
+        tested_candidate_keys: list[str] | None = None,
+        tool_cache: dict[str, dict[str, Any]] | None = None,
+        verified_solution: Any = None,
+        verified_result: VerificationResult | None = None,
     ) -> dict[str, Any]:
         verifier_meta = (
             verifier.to_metadata()
@@ -2207,5 +2671,15 @@ class Solver:
             "run_outcomes": run_outcomes or [],
             "replanner_inbox": replanner_inbox or [],
             "task_directives": task_directives or {},
+            "tested_candidate_keys": tested_candidate_keys or [],
+            "tool_cache": tool_cache or {},
+            "stats": result.stats.model_dump(),
+            "usage_by_role": {k: v.model_dump() for k, v in result.usage_by_role.items()},
+            "best_candidate": result.best_candidate,
+            "best_verification": (
+                result.best_verification.model_dump() if result.best_verification is not None else None
+            ),
+            "verified_solution": verified_solution,
+            "verified_result": verified_result.model_dump() if verified_result is not None else None,
             "status": result.status,
         }

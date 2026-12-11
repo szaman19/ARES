@@ -291,9 +291,9 @@ Transition = Annotated[Done | Spawn | Suspend | Fail, Field(discriminator="kind"
 class RunBudget(BaseModel):
     """Execution limits for a single StateMachine run or resumed session."""
 
-    max_tasks: int = 500
-    max_depth: int = 32
-    max_wall_clock_s: float = 300.0
+    max_tasks: int | None = 500
+    max_depth: int | None = 32
+    max_wall_clock_s: float | None = None
     max_inline_bytes: int | None = 4096
     max_tokens: int | None = None
     max_cost_usd: float | None = None

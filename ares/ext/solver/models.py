@@ -108,17 +108,21 @@ class SolverConfig(BaseModel):
 
     budget: RunBudget = Field(default_factory=RunBudget)
     max_concurrent: int = 4
-    max_replans: int = 10
+    max_replans: int | None = 10
     replan_interval_tasks: int | None = None
     validate_before_run: bool = True
     max_prompt_chars: int | None = None
     planner_max_prompt_chars: int | None = None
     worker_max_prompt_chars: int | None = None
     worker_max_tool_steps: int = 8
-    replan_max_tool_steps: int = 3
+    replan_max_tool_steps: int = 5
     event_driven_replan: bool = True
     best_runs_k: int = 4
     failing_runs_k: int = 5
+    proc_interface: Literal["guided", "fs", "off"] = "guided"
+    proc_ask_max_queries: int = 4
+    enable_tool_cache: bool = True
+    irq_on_verify_failure: bool = True
 
 
 class CancelToken:
