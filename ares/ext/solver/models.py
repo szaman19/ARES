@@ -123,6 +123,9 @@ class SolverConfig(BaseModel):
     proc_ask_max_queries: int = 4
     enable_tool_cache: bool = True
     irq_on_verify_failure: bool = True
+    allow_tool_synthesis: bool = False
+    max_synthesized_tools: int = 8
+    synthesized_tool_timeout_s: float = 10.0
 
 
 class CancelToken:

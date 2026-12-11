@@ -53,6 +53,7 @@ from ares.ext.solver.protocol import (
 from ares.ext.solver.validation import validate as validate_spec
 from ares.ext.solver.verifier import CommandVerifier, Verifier, VerifyContext
 from ares.ext.tools.base import Tool, ToolContext, ToolResult
+from ares.ext.tools.synthesized import RegisterToolMetaTool, ToolRegistry
 from ares.machine import StateMachine, TaskContext
 from ares.store import ArtifactStore, CheckpointStore, ProcStore, _atomic_write_bytes
 from ares.types import (
@@ -205,9 +206,11 @@ class _ToolCache:
         self._in_flight: dict[str, threading.Event] = {}
 
     @staticmethod
-    def _make_key(tool_name: str, args: dict[str, Any]) -> str:
+    def _make_key(tool_name: str, args: dict[str, Any], cache_version: str | None = None) -> str:
         serialized = json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
         digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        if cache_version:
+            return f"{tool_name}@{cache_version}:{digest}"
         return f"{tool_name}:{digest}"
 
     def _serialize(self, res: ToolResult) -> dict[str, Any]:
@@ -238,7 +241,8 @@ class _ToolCache:
         args: dict[str, Any],
         ctx: ToolContext,
     ) -> tuple[ToolResult, bool]:
-        key = self._make_key(tool.name, args)
+        cache_ver = getattr(tool, "cache_version", None)
+        key = self._make_key(tool.name, args, cache_version=str(cache_ver) if cache_ver else None)
         while True:
             wait_ev: threading.Event | None = None
             with self._lock:
@@ -306,6 +310,7 @@ class _SolverRuntime:
         task_directives: dict[str, list[str]] | None = None,
         tested_candidate_keys: Sequence[str] | None = None,
         tool_cache_entries: dict[str, dict[str, Any]] | None = None,
+        synthesized_tools: Sequence[dict[str, Any]] | None = None,
     ) -> None:
         self.solver = solver
         self.run_id = run_id
@@ -346,6 +351,23 @@ class _SolverRuntime:
             k: list(v) for k, v in (task_directives or {}).items()
         }
         self.tool_cache = _ToolCache(store, initial_entries=tool_cache_entries)
+        allowed_read_roots = [
+            Path(ds.uri)
+            for ds in spec.data_sources
+            if ds.kind in ("file", "dir") and ds.uri
+        ]
+        self.tool_registry = ToolRegistry(
+            solver.tools,
+            allowed_read_roots=allowed_read_roots,
+            max_synthesized=solver.config.max_synthesized_tools,
+            default_timeout_s=solver.config.synthesized_tool_timeout_s,
+        )
+        if synthesized_tools:
+            self.tool_registry.load_specs(
+                synthesized_tools,
+                store=store,
+                run_dir=run_path,
+            )
         self._msg_counter: int = len(self.replanner_inbox)
         self._outcome_counter: int = len(self.run_outcomes)
         self._active_interrupt_id: str | None = None
@@ -456,6 +478,7 @@ class _SolverRuntime:
                 task_directives=dict(self.task_directives),
                 tested_candidate_keys=sorted(self.tested_candidate_keys),
                 tool_cache=self.tool_cache.export_entries(),
+                synthesized_tools=self.tool_registry.export_specs(),
                 verified_solution=self.verified_solution,
                 verified_result=self.verified_result,
             )
@@ -877,13 +900,36 @@ class _SolverRuntime:
             self.emit("task_started", task_id=task.id, payload={"role": "planner"})
 
             note_hits = self.notes.search(self.spec.goal, limit=5)
-            decision, call_usage = run_plan_step(
-                solver.planner_llm,
-                self.spec,
-                tools=solver.tools,
-                note_hits=note_hits,
-                max_prompt_chars=planner_max_prompt_chars,
-            )
+            if solver.config.allow_tool_synthesis:
+                reg_tool = RegisterToolMetaTool(self.tool_registry)
+
+                def _get_plan_tools() -> list[Tool]:
+                    return [*self.tool_registry.get_all(), reg_tool]
+
+                decision, call_usage = run_plan_step(
+                    solver.planner_llm,
+                    self.spec,
+                    tools=self.tool_registry.get_all(),
+                    note_hits=note_hits,
+                    max_prompt_chars=planner_max_prompt_chars,
+                    planner_tools=[reg_tool],
+                    store=ctx.store,
+                    run_dir=self.run_path,
+                    task_id=task.id,
+                    proc=ctx.proc,
+                    tool_executor=lambda tname, targs, tctx: self.execute_tool(
+                        {t.name: t for t in _get_plan_tools()}, tname, targs, tctx
+                    ),
+                    tools_provider=_get_plan_tools,
+                )
+            else:
+                decision, call_usage = run_plan_step(
+                    solver.planner_llm,
+                    self.spec,
+                    tools=self.tool_registry.get_all(),
+                    note_hits=note_hits,
+                    max_prompt_chars=planner_max_prompt_chars,
+                )
             ctx.record_usage(
                 prompt_tokens=call_usage.prompt_tokens,
                 completion_tokens=call_usage.completion_tokens,
@@ -1050,7 +1096,23 @@ class _SolverRuntime:
                 directives.append(inline_directive.strip())
             child_messages = self.pop_parent_messages(task.id)
 
-            worker_tool_map = {t.name: t for t in solver.tools}
+            requested_tools = task.input.get("tools")
+            assigned_tools = self.tool_registry.resolve(requested_tools)
+            worker_tool_map: dict[str, Tool] = {t.name: t for t in assigned_tools}
+            unassigned_catalog = (
+                self.tool_registry.unassigned_catalog(set(worker_tool_map.keys()))
+                if requested_tools is not None
+                else []
+            )
+
+            def _request_worker_tool(tname: str) -> Tool | None:
+                if tname == "register_tool" or tname.startswith("proc_"):
+                    return None
+                found = self.tool_registry.get(tname)
+                if found is not None:
+                    worker_tool_map[found.name] = found
+                return found
+
             action, tool_trace, call_usage = run_worker_tool_loop(
                 solver.worker_llm,
                 spec=self.spec,
@@ -1061,7 +1123,7 @@ class _SolverRuntime:
                 directives=directives,
                 child_messages=child_messages,
                 duplicate_candidate_checker=lambda cand: self.check_duplicate_candidate(cand, task.id),
-                tools=solver.tools,
+                tools=assigned_tools,
                 note_index=self.notes,
                 store=ctx.store,
                 run_dir=self.run_path,
@@ -1071,6 +1133,8 @@ class _SolverRuntime:
                 tool_executor=lambda tname, targs, tctx: self.execute_tool(
                     worker_tool_map, tname, targs, tctx
                 ),
+                unassigned_tool_catalog=unassigned_catalog,
+                request_tool_fn=_request_worker_tool if unassigned_catalog else None,
             )
             ctx.record_usage(
                 prompt_tokens=call_usage.prompt_tokens,
@@ -1208,16 +1272,19 @@ class _SolverRuntime:
                     )
                     self.update_node(task.id, status="done", summary=f"Answered {req.request_id}")
                     self.emit("task_completed", task_id=task.id, payload={"kind": "work"})
+                    cont_input: dict[str, Any] = {
+                        "title": f"Continue {title}",
+                        "instructions": f"{instructions}\nUser input ({req.request_id}): {json.dumps(answer, ensure_ascii=False)}",
+                        "kind": "work",
+                    }
+                    if requested_tools is not None:
+                        cont_input["tools"] = list(requested_tools)
                     return Spawn(
                         tasks=[],
                         then=TaskSpec(
                             id=cont_id,
                             state="execute_task",
-                            input={
-                                "title": f"Continue {title}",
-                                "instructions": f"{instructions}\nUser input ({req.request_id}): {json.dumps(answer, ensure_ascii=False)}",
-                                "kind": "work",
-                            },
+                            input=cont_input,
                         ),
                         graph_edits=local_edits,
                     )
@@ -1340,16 +1407,19 @@ class _SolverRuntime:
                         },
                     )
                 else:
+                    sub_input: dict[str, Any] = {
+                        "title": sub.title,
+                        "instructions": sub.instructions,
+                        "kind": "work",
+                        "parent_logical_id": cont_id,
+                    }
+                    if sub.tools is not None:
+                        sub_input["tools"] = list(sub.tools)
                     sub_spec = TaskSpec(
                         id=sub_id,
                         state="execute_task",
                         depends_on=list(sub.depends_on),
-                        input={
-                            "title": sub.title,
-                            "instructions": sub.instructions,
-                            "kind": "work",
-                            "parent_logical_id": cont_id,
-                        },
+                        input=sub_input,
                     )
                 self.upsert_node(
                     LogicalTaskNode(
@@ -1375,13 +1445,20 @@ class _SolverRuntime:
                 )
                 self.update_node(task.id, status="done", summary=f"Enqueued {sub_id}")
                 self.emit("task_completed", task_id=task.id, payload={"kind": "work"})
+                cont_input_sub: dict[str, Any] = {
+                    "title": f"Resume {title}",
+                    "instructions": instructions,
+                    "kind": "work",
+                }
+                if requested_tools is not None:
+                    cont_input_sub["tools"] = list(requested_tools)
                 return Spawn(
                     tasks=[sub_spec],
                     then=TaskSpec(
                         id=cont_id,
                         state="execute_task",
                         on_dep_failure="deliver",
-                        input={"title": f"Resume {title}", "instructions": instructions, "kind": "work"},
+                        input=cont_input_sub,
                     ),
                     graph_edits=local_edits,
                 )
@@ -1697,10 +1774,18 @@ class _SolverRuntime:
                 worker_llm=solver.worker_llm,
                 record_worker_usage=_record_proc_ask_worker_usage,
                 max_queries=proc_ask_max_queries,
-                existing_tool_names=[t.name for t in solver.tools],
+                existing_tool_names=[t.name for t in self.tool_registry.get_all()],
             )
-            replan_tools = [*solver.tools, *proc_tools]
-            replan_tool_map = {t.name: t for t in replan_tools}
+            synth_meta_tools: list[Tool] = (
+                [RegisterToolMetaTool(self.tool_registry)]
+                if solver.config.allow_tool_synthesis
+                else []
+            )
+
+            def _get_replan_tools() -> list[Tool]:
+                return [*self.tool_registry.get_all(), *proc_tools, *synth_meta_tools]
+
+            replan_tools = _get_replan_tools()
 
             decision, call_usage = run_replan_step(
                 solver.planner_llm,
@@ -1724,10 +1809,12 @@ class _SolverRuntime:
                 duplicate_candidate_checker=lambda cand: self.check_duplicate_candidate(cand, task.id),
                 proc=ctx.proc,
                 tool_executor=lambda tname, targs, tctx: self.execute_tool(
-                    replan_tool_map, tname, targs, tctx
+                    {t.name: t for t in _get_replan_tools()}, tname, targs, tctx
                 ),
                 tested_candidate_keys=self.get_tested_candidate_keys(),
                 proc_interface=proc_mode,
+                tools_provider=_get_replan_tools,
+                allow_tool_synthesis=solver.config.allow_tool_synthesis,
             )
             ctx.record_usage(
                 prompt_tokens=call_usage.prompt_tokens,
@@ -2403,6 +2490,7 @@ class Solver:
             task_directives=dict(meta.get("task_directives", {})),
             tested_candidate_keys=list(meta.get("tested_candidate_keys", [])),
             tool_cache_entries=dict(meta.get("tool_cache", {})),
+            synthesized_tools=list(meta.get("synthesized_tools", [])),
         )
 
         provided = dict(resume_inputs or {})
@@ -2468,6 +2556,7 @@ class Solver:
                         task_directives=runtime.task_directives,
                         tested_candidate_keys=runtime.get_tested_candidate_keys(),
                         tool_cache=runtime.tool_cache.export_entries(),
+                        synthesized_tools=runtime.tool_registry.export_specs(),
                         verified_solution=runtime.verified_solution,
                         verified_result=runtime.verified_result,
                     ),
@@ -2627,6 +2716,7 @@ class Solver:
                 task_directives=runtime.task_directives,
                 tested_candidate_keys=runtime.get_tested_candidate_keys(),
                 tool_cache=runtime.tool_cache.export_entries(),
+                synthesized_tools=runtime.tool_registry.export_specs(),
                 verified_solution=runtime.verified_solution,
                 verified_result=runtime.verified_result,
             ),
@@ -2650,6 +2740,7 @@ class Solver:
         task_directives: dict[str, list[str]] | None = None,
         tested_candidate_keys: list[str] | None = None,
         tool_cache: dict[str, dict[str, Any]] | None = None,
+        synthesized_tools: list[dict[str, Any]] | None = None,
         verified_solution: Any = None,
         verified_result: VerificationResult | None = None,
     ) -> dict[str, Any]:
@@ -2673,6 +2764,7 @@ class Solver:
             "task_directives": task_directives or {},
             "tested_candidate_keys": tested_candidate_keys or [],
             "tool_cache": tool_cache or {},
+            "synthesized_tools": synthesized_tools or [],
             "stats": result.stats.model_dump(),
             "usage_by_role": {k: v.model_dump() for k, v in result.usage_by_role.items()},
             "best_candidate": result.best_candidate,

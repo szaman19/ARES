@@ -119,6 +119,13 @@ class NoteDraft(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class ToolCallSpec(BaseModel):
+    """Tool invocation requested by a planner or worker LLM."""
+
+    name: str
+    args: dict[str, Any] = Field(default_factory=dict)
+
+
 class PlannedTask(BaseModel):
     """Single task planned by Planner/Replanner for compilation into L1 TaskSpecs."""
 
@@ -127,21 +134,32 @@ class PlannedTask(BaseModel):
     instructions: str
     kind: Literal["work", "user_input", "combine"] = "work"
     depends_on: list[str] = Field(default_factory=list)
+    tools: list[str] | None = None
     input_request: InputRequestDraft | None = None
 
 
 class PlanDecision(BaseModel):
-    """Initial decomposition emitted by ``plan``."""
+    """Initial decomposition emitted by ``plan`` (optionally preceded by planner tool calls)."""
 
     summary: str = ""
     tasks: list[PlannedTask] = Field(default_factory=list)
+    tool_call: ToolCallSpec | None = None
 
-
-class ToolCallSpec(BaseModel):
-    """Tool invocation requested by a worker LLM."""
-
-    name: str
-    args: dict[str, Any] = Field(default_factory=dict)
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_tool_call(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        copied = dict(data)
+        if copied.get("tool_call") is None and copied.get("name") and (
+            "args" in copied or "arguments" in copied
+        ):
+            raw_args = copied.get("args") if "args" in copied else copied.get("arguments")
+            copied["tool_call"] = {
+                "name": str(copied["name"]),
+                "args": dict(raw_args) if isinstance(raw_args, dict) else {},
+            }
+        return copied
 
 
 class SubtaskDraft(BaseModel):
@@ -152,6 +170,7 @@ class SubtaskDraft(BaseModel):
     instructions: str
     kind: Literal["work", "user_input"] = "work"
     depends_on: list[str] = Field(default_factory=list)
+    tools: list[str] | None = None
     input_request: InputRequestDraft | None = None
 
 
@@ -339,14 +358,14 @@ def _format_problem_summary(spec: ProblemSpec) -> dict[str, Any]:
     }
 
 
-def _format_tools_summary(tools: Sequence[Tool]) -> list[dict[str, Any]]:
+def _format_tools_summary(tools: Sequence[Tool], *, limit: int = 24) -> list[dict[str, Any]]:
     return [
         {
             "name": t.name,
             "description": _clip(t.description, 160),
             "parameters_schema": t.parameters_schema,
         }
-        for t in tools[:16]
+        for t in tools[:limit]
     ]
 
 
@@ -521,17 +540,20 @@ def compile_plan_to_tasks(
                 )
             )
         else:
+            task_input: dict[str, Any] = {
+                "title": pt.title,
+                "instructions": pt.instructions,
+                "kind": pt.kind,
+            }
+            if pt.tools is not None:
+                task_input["tools"] = list(pt.tools)
             specs.append(
                 TaskSpec(
                     id=tid,
                     state="execute_task",
                     depends_on=resolved_deps,
                     on_dep_failure="deliver" if pt.kind == "combine" else "fail",
-                    input={
-                        "title": pt.title,
-                        "instructions": pt.instructions,
-                        "kind": pt.kind,
-                    },
+                    input=task_input,
                     metadata={
                         "title": pt.title,
                         "instructions": pt.instructions,
@@ -744,55 +766,199 @@ def run_plan_step(
     tools: Sequence[Tool] = (),
     note_hits: Sequence[NoteHit] = (),
     max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
+    planner_tools: Sequence[Tool] = (),
+    store: ArtifactStore | None = None,
+    run_dir: Path | None = None,
+    task_id: str = "plan_1",
+    max_tool_steps: int = 3,
+    proc: TaskProcHandle | None = None,
+    tool_executor: Callable[[str, dict[str, Any], ToolContext], tuple[ToolResult, bool]] | None = None,
+    tools_provider: Callable[[], Sequence[Tool]] | None = None,
 ) -> tuple[PlanDecision, Usage]:
-    """Run a single Planner LLM call and return a validated ``PlanDecision`` + ``Usage``."""
-    system_prompt = (
+    """Run Planner LLM call(s) and return a validated ``PlanDecision`` + ``Usage``."""
+    base_system_prompt = (
         "You are the ARES Planner. Decompose the goal into a concise, acyclic task DAG "
         "as JSON matching PlanDecision: {\"summary\": str, \"tasks\": [{\"id\": str, "
         "\"title\": str, \"instructions\": str, \"kind\": \"work\"|\"user_input\"|\"combine\", "
         "\"depends_on\": [str]}]}. Keep task IDs short ASCII identifiers."
     )
-    sections: list[tuple[str, Any]] = [
-        ("Problem", _format_problem_summary(spec)),
-        ("AvailableTools", _format_tools_summary(tools)),
-    ]
-    if note_hits:
-        note_limit = None if max_prompt_chars is None else max(200, max_prompt_chars // 24)
-        sections.append(("RelevantNotes", _format_notes_summary(note_hits, field_max_chars=note_limit)))
+    has_planner_tools = bool(planner_tools)
+    if has_planner_tools:
+        system_prompt = (
+            f"{base_system_prompt} "
+            "If workers need a reusable deterministic Python tool, call register_tool first by returning "
+            "{\"summary\": str, \"tool_call\": {\"name\": \"register_tool\", \"args\": {...}}, \"tasks\": []}. "
+            "You may also set optional \"tools\": [str] on each task to scope which tools that worker sees."
+        )
+    else:
+        system_prompt = base_system_prompt
 
-    extra_messages: list[LLMMessage] = []
+    note_limit = None if max_prompt_chars is None else max(200, max_prompt_chars // 24)
+    dep_out_max = None if max_prompt_chars is None else max(400, min(1400, max_prompt_chars // 10))
+    active_store = store if store is not None else ArtifactStore()
+    tool_ctx = ToolContext(store=active_store, task_id=task_id, run_dir=run_dir)
+    plan_tool_trace: list[dict[str, Any]] = []
     total_usage = Usage()
     last_err: Exception | None = None
+    eff_steps = max(0, max_tool_steps) if has_planner_tools else 0
+    prompt_saved = False
 
-    for attempt in range(2):
-        resp, _ = _complete_with_context_retry(
-            planner_llm,
-            sections=sections,
-            system_prompt=system_prompt,
-            response_model=PlanDecision,
-            base_max_chars=max_prompt_chars,
-            extra_messages=extra_messages,
-            temperature=0.0,
-        )
-        total_usage = total_usage.add(_usage_from_llm(resp))
-        try:
-            parsed = _parse_model_response(
-                resp,
-                PlanDecision,
-                plain_text_fallback=lambda txt: PlanDecision(summary=str(txt or "")),
+    def _current_tools() -> list[Tool]:
+        if tools_provider is not None:
+            raw = list(tools_provider())
+        else:
+            raw = [*tools, *planner_tools]
+        dedup: list[Tool] = []
+        seen: set[str] = set()
+        for t in raw:
+            if t.name not in seen:
+                seen.add(t.name)
+                dedup.append(t)
+        return dedup
+
+    for step in range(eff_steps + 1):
+        current_tools = _current_tools()
+        tool_map = {t.name: t for t in current_tools}
+        sections: list[tuple[str, Any]] = [
+            ("Problem", _format_problem_summary(spec)),
+            ("AvailableTools", _format_tools_summary(current_tools)),
+        ]
+        if note_hits:
+            sections.append(("RelevantNotes", _format_notes_summary(note_hits, field_max_chars=note_limit)))
+        if plan_tool_trace:
+            sections.append(("PlannerToolTrace", plan_tool_trace[-4:]))
+
+        if proc is not None and not prompt_saved:
+            initial_prompt = build_bounded_prompt(
+                sections,
+                max_chars=_prompt_budget_for_body(max_prompt_chars, system_prompt),
             )
-            assert isinstance(parsed, PlanDecision)
+            pfname = f"prompt_a{proc.attempt}.md"
+            proc.write_text(pfname, f"# SYSTEM\n{system_prompt}\n\n# USER\n{initial_prompt}\n")
+            proc.append("prompt_written", {"file": pfname})
+            prompt_saved = True
+
+        extra_messages: list[LLMMessage] = []
+        parsed: PlanDecision | None = None
+        for attempt in range(2):
+            resp, _ = _complete_with_context_retry(
+                planner_llm,
+                sections=sections,
+                system_prompt=system_prompt,
+                response_model=PlanDecision,
+                base_max_chars=max_prompt_chars,
+                extra_messages=extra_messages,
+                temperature=0.0,
+            )
+            total_usage = total_usage.add(_usage_from_llm(resp))
+            try:
+                cand = _parse_model_response(
+                    resp,
+                    PlanDecision,
+                    plain_text_fallback=lambda txt: PlanDecision(summary=str(txt or "")),
+                )
+                assert isinstance(cand, PlanDecision)
+                _record_proc_llm_step(
+                    proc,
+                    step_label=f"{step + 1}.{attempt + 1}" if has_planner_tools else attempt + 1,
+                    resp=resp,
+                    parsed_action="tool_call" if (cand.tool_call is not None and not cand.tasks) else "plan",
+                    thought=cand.summary,
+                    tool_name=cand.tool_call.name if cand.tool_call is not None else None,
+                    tool_args=cand.tool_call.args if cand.tool_call is not None else None,
+                )
+                parsed = cand
+                break
+            except (ValidationError, json.JSONDecodeError, ValueError) as exc:
+                last_err = exc
+                _record_proc_llm_step(
+                    proc,
+                    step_label=f"{step + 1}.{attempt + 1}" if has_planner_tools else attempt + 1,
+                    resp=resp,
+                    parsed_action="parse_error",
+                    thought=str(exc),
+                )
+                if attempt == 0:
+                    extra_messages = [
+                        LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
+                        LLMMessage(
+                            role="user",
+                            content=f"Invalid PlanDecision JSON ({exc}). Return ONLY valid JSON.",
+                        ),
+                    ]
+        if parsed is None:
+            raise ValueError(f"Planner failed to emit valid PlanDecision: {last_err}")
+
+        if not has_planner_tools or parsed.tool_call is None or parsed.tasks:
             return parsed, total_usage
-        except (ValidationError, json.JSONDecodeError, ValueError) as exc:
-            last_err = exc
-            if attempt == 0:
-                extra_messages = [
-                    LLMMessage(role="assistant", content=_clip(resp.text or "", 400)),
+
+        if step >= eff_steps:
+            resp_final, _ = _complete_with_context_retry(
+                planner_llm,
+                sections=sections,
+                system_prompt=system_prompt,
+                response_model=PlanDecision,
+                base_max_chars=max_prompt_chars,
+                extra_messages=[
                     LLMMessage(
                         role="user",
-                        content=f"Invalid PlanDecision JSON ({exc}). Return ONLY valid JSON.",
-                    ),
-                ]
+                        content="Planner tool budget exhausted. Emit PlanDecision with non-empty `tasks` and no `tool_call`.",
+                    )
+                ],
+                temperature=0.0,
+            )
+            total_usage = total_usage.add(_usage_from_llm(resp_final))
+            try:
+                final_parsed = _parse_model_response(
+                    resp_final,
+                    PlanDecision,
+                    plain_text_fallback=lambda txt: PlanDecision(summary=str(txt or "")),
+                )
+                assert isinstance(final_parsed, PlanDecision)
+                return final_parsed, total_usage
+            except (ValidationError, json.JSONDecodeError, ValueError):
+                return PlanDecision(summary=parsed.summary or "Planner tool budget exhausted."), total_usage
+
+        tc = parsed.tool_call
+        tname = tc.name
+        targs = dict(tc.args)
+        if tname not in tool_map:
+            tool_res = ToolResult(
+                ok=False,
+                error=f"Unknown planner tool {tname!r}; available: {sorted(tool_map.keys())}",
+            )
+            from_cache = False
+        elif tool_executor is not None:
+            tool_res, from_cache = tool_executor(tname, targs, tool_ctx)
+        else:
+            try:
+                tool_res, from_cache = tool_map[tname].execute(targs, tool_ctx), False
+            except Exception as exc:  # noqa: BLE001
+                tool_res = ToolResult(ok=False, error=f"Tool {tname!r} raised {type(exc).__name__}: {exc}")
+                from_cache = False
+
+        _record_proc_tool_result(
+            proc,
+            step_num=step + 1,
+            tool_name=tname,
+            tool_args=targs,
+            tool_res=tool_res,
+            cached=from_cache,
+        )
+        plan_tool_trace.append(
+            {
+                "step": step + 1,
+                "tool": tname,
+                "args": targs,
+                "ok": tool_res.ok,
+                "output": _clip(json.dumps(tool_res.output, ensure_ascii=False, default=str), dep_out_max)
+                if tool_res.output is not None
+                else None,
+                "error": _clip(tool_res.error, 400) if tool_res.error else None,
+                "artifacts": [a.ref_id for a in tool_res.artifacts],
+            }
+        )
+
     raise ValueError(f"Planner failed to emit valid PlanDecision: {last_err}")
 
 
@@ -967,6 +1133,22 @@ def _build_frontier_graph_context(
     return out
 
 
+class _RequestToolDescriptor:
+    """Prompt-only Tool descriptor for worker on-demand `request_tool(name)` binding."""
+
+    name: str = "request_tool"
+    description: str = (
+        "Bind an existing tool listed in OtherAvailableTools by name so you can call it in your next step."
+    )
+    parameters_schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Exact tool name from OtherAvailableTools."},
+        },
+        "required": ["name"],
+    }
+
+
 def run_worker_tool_loop(
     worker_llm: LLMClient,
     *,
@@ -986,9 +1168,15 @@ def run_worker_tool_loop(
     max_prompt_chars: int | None = DEFAULT_MAX_PROMPT_CHARS,
     proc: TaskProcHandle | None = None,
     tool_executor: Callable[[str, dict[str, Any], ToolContext], tuple[ToolResult, bool]] | None = None,
+    unassigned_tool_catalog: Sequence[dict[str, str]] = (),
+    request_tool_fn: Callable[[str], Tool | None] | None = None,
 ) -> tuple[WorkerAction, list[dict[str, Any]], Usage]:
     """Run a bounded single-task worker loop supporting tool calls inside an ARES task frame."""
-    tool_map = {t.name: t for t in tools}
+    active_tools: list[Tool] = list(tools)
+    tool_map: dict[str, Tool] = {t.name: t for t in active_tools}
+    remaining_catalog: list[dict[str, str]] = [
+        dict(entry) for entry in unassigned_tool_catalog if entry.get("name") not in tool_map
+    ]
     active_store = store if store is not None else ArtifactStore()
     tool_ctx = ToolContext(store=active_store, task_id=task_id, run_dir=run_dir)
 
@@ -1013,6 +1201,58 @@ def run_worker_tool_loop(
     seen_local_calls: dict[str, int] = {}
 
     def _run_tool(tname: str, targs: dict[str, Any]) -> tuple[ToolResult, bool]:
+        nonlocal remaining_catalog
+        if tname == "request_tool" and request_tool_fn is not None:
+            target_name = str(targs.get("name") or "").strip()
+            if not target_name:
+                return ToolResult(ok=False, error="name is required for request_tool."), False
+            if target_name in tool_map:
+                existing = tool_map[target_name]
+                return (
+                    ToolResult(
+                        ok=True,
+                        output={
+                            "bound": True,
+                            "already_bound": True,
+                            "name": existing.name,
+                            "description": existing.description,
+                            "parameters_schema": existing.parameters_schema,
+                        },
+                    ),
+                    False,
+                )
+            bound = request_tool_fn(target_name)
+            if bound is not None:
+                active_tools.append(bound)
+                tool_map[bound.name] = bound
+                remaining_catalog = [
+                    c for c in remaining_catalog if c.get("name") != bound.name
+                ]
+                return (
+                    ToolResult(
+                        ok=True,
+                        output={
+                            "bound": True,
+                            "name": bound.name,
+                            "description": bound.description,
+                            "parameters_schema": bound.parameters_schema,
+                        },
+                    ),
+                    False,
+                )
+            avail = [c.get("name") for c in remaining_catalog]
+            return (
+                ToolResult(
+                    ok=False,
+                    error=(
+                        f"Tool {target_name!r} is not registered. Available to request: {avail}. "
+                        "If you need a new tool synthesized, emit action='escalate' with kind='blocked' "
+                        "describing the tool you need."
+                    ),
+                ),
+                False,
+            )
+
         if tname not in tool_map:
             return (
                 ToolResult(
@@ -1061,8 +1301,13 @@ def run_worker_tool_loop(
             sections.append(("GraphContext", graph_summary))
         if note_hits:
             sections.append(("RelevantNotes", _format_notes_summary(note_hits, field_max_chars=note_field_max)))
-        if tools:
-            sections.append(("Tools", _format_tools_summary(tools)))
+        tools_for_prompt: list[Any] = list(active_tools)
+        if request_tool_fn is not None and remaining_catalog:
+            tools_for_prompt.append(_RequestToolDescriptor())
+        if tools_for_prompt:
+            sections.append(("Tools", _format_tools_summary(tools_for_prompt)))
+        if request_tool_fn is not None and remaining_catalog:
+            sections.append(("OtherAvailableTools", remaining_catalog[:16]))
         if tool_trace:
             sections.append(("ToolTrace", tool_trace[-4:]))
         if repair_hint:
@@ -1277,13 +1522,18 @@ def run_replan_step(
     tool_executor: Callable[[str, dict[str, Any], ToolContext], tuple[ToolResult, bool]] | None = None,
     tested_candidate_keys: Sequence[str] = (),
     proc_interface: str = "guided",
+    tools_provider: Callable[[], Sequence[Tool]] | None = None,
+    allow_tool_synthesis: bool = False,
 ) -> tuple[ReplanDecision, Usage]:
     """Run an event-driven contrastive Replanner loop over FrontierGraph, ProcStore tools, BestRuns, FailingRuns, and TaskInbox."""
-    tool_map = {t.name: t for t in tools}
+    def _current_tools() -> list[Tool]:
+        return list(tools_provider()) if tools_provider is not None else list(tools)
+
     active_store = store if store is not None else ArtifactStore()
     tool_ctx = ToolContext(store=active_store, task_id=task_id, run_dir=run_dir)
 
-    has_proc_tools = proc_interface != "off" and any(t.name.startswith("proc_") for t in tools)
+    initial_tools = _current_tools()
+    has_proc_tools = proc_interface != "off" and any(t.name.startswith("proc_") for t in initial_tools)
     proc_hint = ""
     verify_stop_hint = ""
     if proc_interface == "guided" and has_proc_tools:
@@ -1300,12 +1550,19 @@ def run_replan_step(
             "while problem budget remains; first inspect that worker's raw tool calls/outputs with proc_ask or proc_read "
             "(or proc_grep) to verify whether the worker misread tool results. "
         )
+    synth_hint = (
+        "Use register_tool via action='tool_call' to synthesize and smoke-test a reusable Python tool (`def run(args, context): ...`) "
+        "when workers need one, and optionally set tasks[].tools=[...] to scope each worker's tools. "
+        if allow_tool_synthesis
+        else ""
+    )
 
     system_prompt = (
         "You are the ARES Replanner (event-driven coordinator). Contrast BestRuns vs FailingRuns across all waves, "
         "read TaskInbox escalations from workers/children, and inspect shared notes (prefer grounded_by_tools=true). "
         f"{proc_hint}"
         f"{verify_stop_hint}"
+        f"{synth_hint}"
         "Never re-propose or re-test candidates already listed in FailingRuns/BestRuns/TestedCandidates. "
         "If FailingRuns/DepOutcomes indicate an exhausted or unrecoverable problem resource budget, emit action='stop' immediately. "
         "You may: (1) use action='tool_call' to spot-check or introspect tasks directly; "
@@ -1338,22 +1595,22 @@ def run_replan_step(
     replan_tool_trace: list[dict[str, Any]] = []
     total_usage = Usage()
     last_err: Exception | None = None
-    eff_steps = max(0, max_tool_steps) if tools else 0
+    eff_steps = max(0, max_tool_steps) if initial_tools else 0
     prompt_saved = False
 
-    def _run_replan_tool(tname: str, targs: dict[str, Any]) -> tuple[ToolResult, bool]:
-        if tname not in tool_map:
+    def _run_replan_tool(tname: str, targs: dict[str, Any], cur_map: dict[str, Tool]) -> tuple[ToolResult, bool]:
+        if tname not in cur_map:
             return (
                 ToolResult(
                     ok=False,
-                    error=f"Unknown tool {tname!r}; available: {sorted(tool_map.keys())}",
+                    error=f"Unknown tool {tname!r}; available: {sorted(cur_map.keys())}",
                 ),
                 False,
             )
         if tool_executor is not None and not tname.startswith("proc_"):
             return tool_executor(tname, targs, tool_ctx)
         try:
-            return tool_map[tname].execute(targs, tool_ctx), False
+            return cur_map[tname].execute(targs, tool_ctx), False
         except Exception as exc:  # noqa: BLE001
             return (
                 ToolResult(ok=False, error=f"Tool {tname!r} raised {type(exc).__name__}: {exc}"),
@@ -1361,6 +1618,8 @@ def run_replan_step(
             )
 
     for step in range(eff_steps + 1):
+        current_tools = _current_tools()
+        tool_map = {t.name: t for t in current_tools}
         sections: list[tuple[str, Any]] = [
             ("Problem", _format_problem_summary(spec)),
             ("Trigger", trigger),
@@ -1403,8 +1662,8 @@ def run_replan_step(
             sections.append(("NoteHits", _format_notes_summary(note_hits, field_max_chars=note_field_max)))
         if guidance:
             sections.append(("CallerGuidance", guidance))
-        if tools:
-            sections.append(("AvailableTools", _format_tools_summary(tools)))
+        if current_tools:
+            sections.append(("AvailableTools", _format_tools_summary(current_tools)))
         if replan_tool_trace:
             sections.append(("ReplannerToolTrace", replan_tool_trace[-4:]))
 
@@ -1536,7 +1795,7 @@ def run_replan_step(
         tc = parsed.tool_call
         tname = tc.name if tc is not None else "<missing>"
         targs = dict(tc.args) if tc is not None else {}
-        tool_res, from_cache = _run_replan_tool(tname, targs)
+        tool_res, from_cache = _run_replan_tool(tname, targs, tool_map)
         _record_proc_tool_result(
             proc,
             step_num=step + 1,
